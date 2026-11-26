@@ -1,13 +1,12 @@
 {
   "expo": {
-    "name": "growvidya-student",
+    "name": "Growvidya Student",
     "slug": "growvidya-student",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/images/growvidya_student_app_icon.png",
     "scheme": "growvidyastudent",
     "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
     "splash": {
       "image": "./assets/images/logo_light.png",
       "resizeMode": "contain",
@@ -32,10 +31,9 @@
         "android.permission.RECORD_AUDIO"
       ],
       "adaptiveIcon": {
-        "foregroundImage": "./assets/images/adaptive-icon.png",
+        "foregroundImage": "./assets/images/growvidya_student_app_icon.png",
         "backgroundColor": "#ffffff"
       },
-      "usesCleartextTraffic": true,
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
       "softwareKeyboardLayoutMode": "pan"
@@ -70,7 +68,6 @@
       "reactCompiler": true
     },
     "extra": {
-      "router": {},
       "eas": {
         "projectId": "ecb491d8-f312-446c-990a-ff33297b0d5c"
       }
