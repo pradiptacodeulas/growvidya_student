@@ -40,29 +40,35 @@ export interface ChatMessage {
 
 export const messageService = {
   /**
-   * Get list of permitted contacts (teachers/faculty) for the student
+   * Get list of permitted contacts (teachers/admins) for the student
    */
-  async getContacts(): Promise<{ success: boolean; data: Contact[]; message?: string }> {
-    const res = await apiFetch("/messages/contacts", { method: "GET" });
+  async getContacts(
+    signal?: AbortSignal
+  ): Promise<{ success: boolean; data: Contact[]; message?: string; aborted?: boolean }> {
+    const res = await apiFetch("/messages/contacts", { method: "GET", signal });
     return {
       success: res.success,
       data: Array.isArray(res.data) ? res.data : [],
       message: res.message,
+      aborted: res.aborted,
     };
   },
 
   /**
-   * Get total unread message count for badge
+   * Get total unread message count for badge.
+   * Returns null on network/API failure so callers preserve the last known badge count.
    */
-  async getUnreadCount(): Promise<number> {
+  async getUnreadCount(signal?: AbortSignal): Promise<number | null> {
     try {
-      const res = await apiFetch("/messages/unread-count", { method: "GET" });
+      const res = await apiFetch("/messages/unread-count", { method: "GET", signal });
+      if (res.aborted) return null;
       if (res.success && res.data) {
-        return Number(res.data.unreadCount || res.data.count || 0);
+        const count = Number(res.data.unreadCount ?? res.data.count ?? 0);
+        return Number.isFinite(count) ? count : 0;
       }
-      return 0;
+      return null;
     } catch {
-      return 0;
+      return null;
     }
   },
 
@@ -73,19 +79,31 @@ export const messageService = {
     contactRole: string,
     contactId: number | string,
     limit = 100,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<{
     success: boolean;
     messages: ChatMessage[];
     total: number;
     hasMore: boolean;
     contact?: { id: number; role: string; is_online: boolean };
+    message?: string;
+    aborted?: boolean;
   }> {
-    const role = String(contactRole).toLowerCase();
+    const role = String(contactRole || "teacher").toLowerCase();
     const id = Number(contactId);
+    if (!Number.isFinite(id) || id <= 0) {
+      return {
+        success: false,
+        messages: [],
+        total: 0,
+        hasMore: false,
+        message: "Invalid contact ID.",
+      };
+    }
     const res = await apiFetch(
       `/messages/conversation/${role}/${id}?limit=${limit}&offset=${offset}`,
-      { method: "GET" }
+      { method: "GET", signal }
     );
 
     if (res.success && res.data) {
@@ -103,6 +121,8 @@ export const messageService = {
       messages: [],
       total: 0,
       hasMore: false,
+      message: res.message || res.error,
+      aborted: res.aborted,
     };
   },
 
@@ -165,10 +185,14 @@ export const messageService = {
     error?: string;
   }> {
     try {
-      const res = await apiFetch("/messages/upload", {
-        method: "POST",
-        body: formData,
-      });
+      const res = await apiFetch(
+        "/messages/upload",
+        {
+          method: "POST",
+          body: formData,
+        },
+        30000
+      );
 
       if (res.success && res.data) {
         const filePath = res.data.file_path || res.data.path || res.data.file || res.data.url;
@@ -192,14 +216,13 @@ export const messageService = {
    * Delete a message
    */
   async deleteMessage(messageId: number | string): Promise<boolean> {
-    try {
-      const res = await apiFetch(`/messages/${messageId}`, {
-        method: "DELETE",
-      });
-      return res.success;
-    } catch {
-      return false;
+    const res = await apiFetch(`/messages/${messageId}`, {
+      method: "DELETE",
+    });
+    if (!res.success) {
+      throw new Error(res?.message || res?.error || "Failed to delete message");
     }
+    return true;
   },
 };
 

@@ -1,133 +1,132 @@
-import React, { useState, useEffect, useCallback } from "react";
-import {
-  StyleSheet,
-  Text,
-  View,
-  ScrollView,
-  TouchableOpacity,
-  ActivityIndicator,
-  RefreshControl,
-} from "react-native";
+import React, { useCallback } from "react";
+import { StyleSheet, Text, View, ScrollView, RefreshControl } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
 import { useTheme } from "../context/ThemeContext";
-import { useAuth } from "../context/AuthContext";
+import { useFetchResource } from "../hooks/useFetchResource";
 import { dashboardService } from "../services/dashboardService";
+import { ScreenHeader } from "../components/common/ScreenHeader";
+import {
+  EmptyState,
+  ErrorState,
+  InlineErrorBanner,
+  LoadingState,
+} from "../components/common/StateView";
+import { formatDisplayDateWithWeekday } from "../utils/dateUtils";
 
 export default function ActivitiesScreen() {
   const { colors } = useTheme();
-  const { token } = useAuth();
 
-  const [activities, setActivities] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  const loadActivities = useCallback(async () => {
-    setLoading(true);
-    try {
-      const list = await dashboardService.getActivities();
-      setActivities(Array.isArray(list) ? list : []);
-    } catch {
-      setActivities([]);
-    } finally {
-      setLoading(false);
-    }
+  const fetchActivities = useCallback(async (signal: AbortSignal) => {
+    const list = await dashboardService.getActivities(signal);
+    return Array.isArray(list) ? list.filter((item) => item && typeof item === "object") : [];
   }, []);
 
-  useEffect(() => {
-    if (token) {
-      loadActivities();
+  const { data: activities, loading, refreshing, error, refresh, retry } = useFetchResource<any[]>(
+    fetchActivities,
+    {
+      initialData: [],
+      fallbackError: "Failed to load student activities.",
     }
-  }, [token, loadActivities]);
+  );
 
   return (
     <SafeAreaView
       style={[styles.container, { backgroundColor: colors.background }]}
-      edges={["top", "left", "right"]}
+      edges={["left", "right"]}
     >
-      <View
-        style={[
-          styles.headerBar,
-          { backgroundColor: colors.headerBg, borderBottomColor: colors.border },
-        ]}
-      >
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => router.back()}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <Ionicons name="chevron-back" size={26} color={colors.textPrimary} />
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Activities</Text>
-          <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
-            Co-curricular, sports and club participation
-          </Text>
-        </View>
-        {loading && <ActivityIndicator size="small" color={colors.primary} />}
-      </View>
+      <ScreenHeader title="Activities" loading={loading && !refreshing} />
+
+      {Boolean(error) && activities.length > 0 && (
+        <InlineErrorBanner message={error} onRetry={retry} />
+      )}
 
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={loading}
-            onRefresh={loadActivities}
+            refreshing={refreshing}
+            onRefresh={refresh}
             colors={[colors.primary]}
             tintColor={colors.primary}
           />
         }
       >
+        {!loading && activities.length > 0 && (
+          <View style={styles.summaryRow}>
+            <View style={[styles.totalBadge, { backgroundColor: colors.primaryLight }]}>
+              <Ionicons name="trophy-outline" size={14} color={colors.primary} />
+              <Text style={[styles.totalBadgeText, { color: colors.primary }]}>
+                {activities.length}{" "}
+                {activities.length === 1 ? "Recorded Activity" : "Recorded Activities"}
+              </Text>
+            </View>
+          </View>
+        )}
+
         {loading && activities.length === 0 ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color={colors.primary} />
-          </View>
+          <LoadingState message="Loading activities..." />
+        ) : error && activities.length === 0 ? (
+          <ErrorState title="Failed to Load Activities" message={error} onRetry={retry} />
         ) : activities.length === 0 ? (
-          <View
-            style={[
-              styles.emptyContainer,
-              { backgroundColor: colors.cardBg, borderColor: colors.border },
-            ]}
-          >
-            <Ionicons name="trophy-outline" size={48} color={colors.textMuted} />
-            <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
-              No Activities Recorded
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-              No co-curricular or extracurricular activities have been logged yet.
-            </Text>
-          </View>
+          <EmptyState
+            icon="trophy-outline"
+            title="No Activities Recorded"
+            subtitle="No co-curricular or extracurricular activities have been logged yet."
+          />
         ) : (
           activities.map((act, idx) => {
+            if (!act || typeof act !== "object") return null;
             const rawDate = act.date || act.activity_date || act.created_at;
-            const dateStr = rawDate ? String(rawDate).slice(0, 10) : "";
-            const category = act.activity_name || act.name || "";
-            const title = act.title || "";
-            const details =
-              act.activity_description ||
-              act.description ||
-              act.remarks ||
-              act.details ||
-              "";
+            const { date: dateLabel, weekday } = formatDisplayDateWithWeekday(rawDate);
+            const category = String(act.activity_name || act.name || "").trim();
+            const title = String(act.title || "").trim();
+            const details = String(
+              act.activity_description || act.description || act.remarks || act.details || ""
+            ).trim();
 
             return (
               <View
-                key={act.id || idx}
+                key={act.id ?? idx}
                 style={[
                   styles.card,
                   { backgroundColor: colors.cardBg, borderColor: colors.border },
                 ]}
               >
                 <View style={styles.cardTop}>
-                  <View style={[styles.badge, { backgroundColor: colors.primaryLight }]}>
-                    <Ionicons name="trophy-outline" size={13} color={colors.primary} />
-                    <Text style={[styles.badgeText, { color: colors.primary }]}>
-                      {category || `Activity #${idx + 1}`}
-                    </Text>
+                  <View style={styles.cardHeaderLeft}>
+                    <View style={[styles.iconCircle, { backgroundColor: colors.primaryLight }]}>
+                      <Ionicons name="trophy-outline" size={16} color={colors.primary} />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      {category ? (
+                        <View style={[styles.badge, { backgroundColor: colors.primaryLight }]}>
+                          <Text style={[styles.badgeText, { color: colors.primary }]}>
+                            {category}
+                          </Text>
+                        </View>
+                      ) : dateLabel ? (
+                        <View style={styles.dateRow}>
+                          <Ionicons name="calendar-outline" size={13} color={colors.primary} />
+                          <Text style={[styles.datePrimaryText, { color: colors.textPrimary }]}>
+                            {dateLabel}
+                          </Text>
+                          {weekday ? (
+                            <Text style={[styles.weekdayText, { color: colors.textMuted }]}>
+                              ({weekday})
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
                   </View>
-                  {dateStr ? (
-                    <Text style={[styles.dateText, { color: colors.textMuted }]}>{dateStr}</Text>
+
+                  {category && dateLabel ? (
+                    <Text style={[styles.dateText, { color: colors.textMuted }]}>
+                      {dateLabel}
+                      {weekday ? ` (${weekday})` : ""}
+                    </Text>
                   ) : null}
                 </View>
 
@@ -136,7 +135,7 @@ export default function ActivitiesScreen() {
                 ) : null}
 
                 {details ? (
-                  <Text style={[styles.desc, { color: colors.textPrimary }]}>{details}</Text>
+                  <Text style={[styles.desc, { color: colors.textSecondary }]}>{details}</Text>
                 ) : null}
               </View>
             );
@@ -149,27 +148,21 @@ export default function ActivitiesScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  headerBar: {
+  scrollContent: { padding: 16, paddingBottom: 32 },
+  summaryRow: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
+    marginBottom: 12,
   },
-  backButton: { marginRight: 12 },
-  headerTitle: { fontSize: 18, fontWeight: "700" },
-  headerSubtitle: { fontSize: 12, marginTop: 1 },
-  scrollContent: { padding: 16, paddingBottom: 32 },
-  loadingBox: { paddingVertical: 48, alignItems: "center" },
-  emptyContainer: {
-    padding: 32,
-    borderRadius: 16,
-    borderWidth: 1,
+  totalBadge: {
+    flexDirection: "row",
     alignItems: "center",
-    marginTop: 24,
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 20,
   },
-  emptyTitle: { fontSize: 16, fontWeight: "700", marginTop: 12 },
-  emptySubtitle: { fontSize: 13, textAlign: "center", marginTop: 4 },
+  totalBadgeText: { fontSize: 12, fontWeight: "700" },
   card: {
     borderRadius: 16,
     borderWidth: 1,
@@ -180,18 +173,38 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: 8,
+    marginBottom: 10,
+    gap: 8,
   },
-  badge: {
+  cardHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flex: 1,
+    gap: 10,
+  },
+  iconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dateRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
+    flexWrap: "wrap",
+  },
+  datePrimaryText: { fontSize: 13.5, fontWeight: "700" },
+  weekdayText: { fontSize: 12, fontWeight: "500" },
+  badge: {
+    alignSelf: "flex-start",
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 8,
   },
   badgeText: { fontSize: 11.5, fontWeight: "700" },
-  dateText: { fontSize: 12 },
+  dateText: { fontSize: 12, fontWeight: "500" },
   title: { fontSize: 15, fontWeight: "700", marginBottom: 4 },
-  desc: { fontSize: 14, lineHeight: 20, fontWeight: "500" },
+  desc: { fontSize: 14, lineHeight: 21, fontWeight: "500" },
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   RefreshControl,
@@ -7,43 +7,140 @@ import {
   Text,
   TouchableOpacity,
   View,
-  Modal,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { useApp } from "../../context/AppContext";
 import { useAuth } from "../../context/AuthContext";
 import { useTheme } from "../../context/ThemeContext";
-import { SchoolNotice } from "../../services/dashboardService";
+import { dashboardService, SchoolNotice } from "../../services/dashboardService";
+import { StudentUserData } from "../../services/authService";
 import { Avatar } from "../../components/Avatar";
+import { ErrorState, LoadingState } from "../../components/common/StateView";
+import { QuickNavGrid } from "../../components/dashboard/QuickNavGrid";
+import { NoticeDetailModal } from "../../components/notices/NoticeDetailModal";
+import { EditProfileModal } from "../../components/profile/EditProfileModal";
+import { formatDisplayDate, formatTimeRange } from "../../utils/dateUtils";
+import { stripHtml } from "../../utils/htmlUtils";
 
 export default function DashboardScreen() {
   const { colors, isDark } = useTheme();
-  const { dashboardData, loadingDashboard, dashboardError, fetchDashboard } = useApp();
-  const { user, token } = useAuth();
+  const { dashboardData, loadingDashboard, dashboardError, fetchDashboard, fetchUnreadCount } = useApp();
+  const { user, token, updateUser } = useAuth();
 
   const [selectedNotice, setSelectedNotice] = useState<SchoolNotice | null>(null);
+  const [editModalVisible, setEditModalVisible] = useState(false);
+  const [fullProfile, setFullProfile] = useState<StudentUserData | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasFocusedOnceRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const profileAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (token) {
-      fetchDashboard();
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      profileAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    setFullProfile(null);
+    try {
+      await Promise.allSettled([fetchDashboard(), fetchUnreadCount()]);
+    } finally {
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
     }
-  }, [token, fetchDashboard]);
+  }, [fetchDashboard, fetchUnreadCount]);
+
+  // Reset initial-focus flag when auth token changes so AppContext's boot fetch isn't duplicated
+  useEffect(() => {
+    profileAbortRef.current?.abort();
+    hasFocusedOnceRef.current = false;
+    setFullProfile(null);
+    setEditModalVisible(false);
+  }, [token]);
+
+  // Only refresh dashboard on returning focus (initial boot is already fetched by AppContext)
+  useFocusEffect(
+    useCallback(() => {
+      if (!token) return;
+      if (!hasFocusedOnceRef.current) {
+        hasFocusedOnceRef.current = true;
+        return;
+      }
+      fetchDashboard();
+    }, [token, fetchDashboard])
+  );
 
   const apiStudent = dashboardData?.student;
+  const editSourceStudent = useMemo<StudentUserData | null>(() => {
+    if (!fullProfile && !apiStudent && !user) return null;
+    return {
+      ...(user || {}),
+      ...(apiStudent || {}),
+      ...(fullProfile || {}),
+    } as StudentUserData;
+  }, [user, apiStudent, fullProfile]);
 
   const studentName =
-    apiStudent?.full_name ||
-    apiStudent?.fullName ||
-    (apiStudent?.first_name ? `${apiStudent.first_name} ${apiStudent.last_name || ""}`.trim() : "") ||
-    (user?.first_name ? `${user.first_name} ${user.last_name || ""}`.trim() : "") ||
+    editSourceStudent?.full_name ||
+    editSourceStudent?.fullName ||
+    (editSourceStudent?.first_name
+      ? `${editSourceStudent.first_name} ${editSourceStudent.last_name || ""}`.trim()
+      : "") ||
     "Student";
 
-  const admissionNo = apiStudent?.admission_number || user?.admission_number || "N/A";
-  const studentEmail = apiStudent?.email_address || user?.email_address || "";
-  const rawPicture = apiStudent?.picture || user?.picture || "";
+  const admissionNo = (editSourceStudent?.admission_number || "").trim();
+  const schoolName = (
+    editSourceStudent?.school_name ||
+    (editSourceStudent as any)?.schoolName ||
+    ""
+  ).trim();
+  const studentEmail = editSourceStudent?.email_address || "";
+  const studentContactNumber = editSourceStudent?.primary_contact_number || "—";
+  const rawPicture = editSourceStudent?.picture || "";
+  const heroClassName = editSourceStudent?.class_name || "";
+  const heroSectionName = editSourceStudent?.section_name || "";
+
+  const handleOpenEditProfile = useCallback(() => {
+    setEditModalVisible(true);
+    const hasCompleteLockedFields = Boolean(
+      editSourceStudent?.date_of_birth &&
+        editSourceStudent?.primary_contact_number &&
+        (editSourceStudent?.gender !== undefined || editSourceStudent?.gender_name)
+    );
+    if (token && !hasCompleteLockedFields) {
+      profileAbortRef.current?.abort();
+      const controller = new AbortController();
+      profileAbortRef.current = controller;
+
+      dashboardService
+        .getProfile(controller.signal)
+        .then((profile) => {
+          if (!isMountedRef.current || controller.signal.aborted) return;
+          if (profile) setFullProfile(profile);
+        })
+        .catch(() => {});
+    }
+  }, [token, editSourceStudent]);
+
+  const handleProfileSaved = useCallback(
+    async (mergedUpdate: Partial<StudentUserData>) => {
+      setFullProfile((prev) => ({
+        ...(prev || editSourceStudent || ({} as StudentUserData)),
+        ...mergedUpdate,
+      }));
+      await updateUser(mergedUpdate);
+      fetchDashboard().catch(() => {});
+    },
+    [editSourceStudent, updateUser, fetchDashboard]
+  );
 
   const metrics = dashboardData?.metrics;
   const totalAssignmentsCount =
@@ -52,11 +149,17 @@ export default function DashboardScreen() {
     metrics?.attemptedAssignments ?? (dashboardData as any)?.total_attempted ?? 0;
   const pendingCount =
     metrics?.pendingAssignments ?? Math.max(0, totalAssignmentsCount - attemptedCount);
-  const completionRate =
+  const rawCompletionRate =
     totalAssignmentsCount > 0
       ? Math.round((attemptedCount / totalAssignmentsCount) * 100)
       : 0;
-  const attendancePercent = metrics?.attendancePercentage ?? 0;
+  const completionRate = Number.isFinite(rawCompletionRate)
+    ? Math.max(0, Math.min(100, rawCompletionRate))
+    : 0;
+  const hasAttendanceDays = (metrics?.totalDays ?? 0) > 0;
+  const attendanceDisplay = hasAttendanceDays ? `${metrics?.attendancePercentage ?? 0}%` : "—";
+  const materialsCount = metrics?.materialsCount ?? 0;
+  const activitiesCount = metrics?.activitiesCount ?? 0;
 
   const todayClasses = dashboardData?.todayClasses || [];
   const notices = dashboardData?.notices || [];
@@ -64,12 +167,8 @@ export default function DashboardScreen() {
   if (loadingDashboard && !dashboardData) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["left", "right"]}>
-        <View style={styles.loadingCenterContainer}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>Loading Dashboard...</Text>
-          <Text style={[styles.loadingSubtitle, { color: colors.textSecondary }]}>
-            Connecting to your school portal
-          </Text>
+        <View style={styles.stateCenterContainer}>
+          <LoadingState message="Loading Dashboard..." />
         </View>
       </SafeAreaView>
     );
@@ -78,20 +177,13 @@ export default function DashboardScreen() {
   if (!dashboardData && dashboardError) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["left", "right"]}>
-        <View style={styles.loadingCenterContainer}>
-          <Ionicons name="alert-circle-outline" size={48} color="#EF4444" />
-          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>Failed to Load Dashboard</Text>
-          <Text style={[styles.loadingSubtitle, { color: colors.textSecondary, marginBottom: 16 }]}>
-            {dashboardError}
-          </Text>
-          <TouchableOpacity
-            style={[styles.retryBtn, { backgroundColor: colors.primary }]}
-            onPress={() => fetchDashboard()}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="refresh-outline" size={18} color="#FFFFFF" />
-            <Text style={styles.retryBtnText}>Try Again</Text>
-          </TouchableOpacity>
+        <View style={styles.stateCenterContainer}>
+          <ErrorState
+            title="Failed to Load Dashboard"
+            message={dashboardError}
+            onRetry={() => fetchDashboard()}
+            retryLabel="Try Again"
+          />
         </View>
       </SafeAreaView>
     );
@@ -104,8 +196,8 @@ export default function DashboardScreen() {
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={loadingDashboard}
-            onRefresh={() => fetchDashboard()}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
             colors={[colors.primary]}
             tintColor={colors.primary}
           />
@@ -118,37 +210,59 @@ export default function DashboardScreen() {
           end={{ x: 1, y: 1 }}
           style={styles.heroBanner}
         >
+          <TouchableOpacity
+            style={styles.heroEditBtn}
+            onPress={handleOpenEditProfile}
+            activeOpacity={0.75}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityLabel="Edit profile"
+          >
+            <Ionicons name="create-outline" size={17} color="#FFFFFF" />
+          </TouchableOpacity>
+
           <View style={styles.heroTopRow}>
             {/* Avatar */}
             <View style={styles.avatarWrapper}>
               <Avatar
                 name={studentName}
                 picture={rawPicture}
-                gender={apiStudent?.gender}
+                gender={editSourceStudent?.gender}
                 size={68}
                 style={styles.heroAvatar}
               />
-              <View style={styles.onlineDot} />
             </View>
 
             <View style={styles.heroMainInfo}>
-              {/* Admission Badge */}
-              <View style={styles.admBadge}>
-                <Ionicons name="id-card-outline" size={12} color="#FFFFFF" />
-                <Text style={styles.admBadgeText}>Adm: {admissionNo}</Text>
+              <View style={styles.heroTopHeaderClearance}>
+                {/* Admission Badge */}
+                {admissionNo ? (
+                  <View style={styles.admBadge}>
+                    <Ionicons name="id-card-outline" size={12} color="#FFFFFF" />
+                    <Text style={styles.admBadgeText}>Adm: {admissionNo}</Text>
+                  </View>
+                ) : null}
+
+                <Text style={styles.welcomeTitle} numberOfLines={1} ellipsizeMode="tail">
+                  {studentName}
+                </Text>
               </View>
 
-              <Text style={styles.welcomeTitle} numberOfLines={1} ellipsizeMode="tail">
-                {studentName}
-              </Text>
+              {schoolName ? (
+                <View style={styles.heroSchoolRow}>
+                  <Ionicons name="business-outline" size={13} color="#A5B4FC" />
+                  <Text style={styles.heroSchoolText} numberOfLines={1} ellipsizeMode="tail">
+                    {schoolName}
+                  </Text>
+                </View>
+              ) : null}
 
               <View style={styles.heroMetaRow}>
-                {(apiStudent?.class_name || user?.class_id) ? (
+                {heroClassName ? (
                   <View style={styles.heroMetaItem}>
                     <Ionicons name="school-outline" size={13} color="#F59E0B" />
                     <Text style={styles.heroMetaText}>
-                      Class {apiStudent?.class_name || user?.class_id}
-                      {apiStudent?.section_name ? ` - ${apiStudent.section_name}` : ""}
+                      Class {heroClassName}
+                      {heroSectionName ? ` - ${heroSectionName}` : ""}
                     </Text>
                   </View>
                 ) : null}
@@ -176,162 +290,13 @@ export default function DashboardScreen() {
         </LinearGradient>
 
         {/* Quick Navigation Cards */}
-        <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>Quick Navigation</Text>
-
-        <View style={styles.quickNavGrid}>
-          {/* Assignments */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/(tabs)/assignment")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#EEF2FF" }]}>
-              <Ionicons name="document-text-outline" size={22} color="#3D5EE1" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Assignments</Text>
-          </TouchableOpacity>
-
-          {/* Timetable */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/timetable")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#E0E7FF" }]}>
-              <Ionicons name="time-outline" size={22} color="#4F46E5" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Timetable</Text>
-          </TouchableOpacity>
-
-          {/* Attendance */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/attendance")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#D1FAE5" }]}>
-              <Ionicons name="checkmark-done-circle-outline" size={22} color="#059669" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Attendance</Text>
-          </TouchableOpacity>
-
-          {/* Exam Results */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/exam-results")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FEF3C7" }]}>
-              <Ionicons name="ribbon-outline" size={22} color="#D97706" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Exam Results</Text>
-          </TouchableOpacity>
-
-          {/* Study Materials */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/study-materials")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#F3E8FF" }]}>
-              <Ionicons name="library-outline" size={22} color="#7C3AED" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Study Material</Text>
-          </TouchableOpacity>
-
-          {/* Syllabus */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/syllabus")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FEF3C7" }]}>
-              <Ionicons name="book-outline" size={22} color="#D97706" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Syllabus</Text>
-          </TouchableOpacity>
-
-          {/* Notice Board */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/notices")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FFEDD5" }]}>
-              <Ionicons name="megaphone-outline" size={22} color="#EA580C" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Notice Board</Text>
-          </TouchableOpacity>
-
-          {/* Transport */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/transport")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#E0F2FE" }]}>
-              <Ionicons name="bus-outline" size={22} color="#0284C7" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Transport</Text>
-          </TouchableOpacity>
-
-          {/* Hostel */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/hostel")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FCE7F3" }]}>
-              <Ionicons name="bed-outline" size={22} color="#DB2777" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Hostel</Text>
-          </TouchableOpacity>
-
-          {/* Activities */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/activities")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FEF9C3" }]}>
-              <Ionicons name="trophy-outline" size={22} color="#CA8A04" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Activities</Text>
-          </TouchableOpacity>
-
-          {/* Documents */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/documents")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#F1F5F9" }]}>
-              <Ionicons name="folder-open-outline" size={22} color="#475569" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Documents</Text>
-          </TouchableOpacity>
-
-          {/* Holidays */}
-          <TouchableOpacity
-            style={[styles.quickNavCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            onPress={() => router.push("/holidays")}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.quickNavCircle, { backgroundColor: "#FEE2E2" }]}>
-              <Ionicons name="calendar-outline" size={22} color="#EF4444" />
-            </View>
-            <Text style={[styles.quickNavLabel, { color: colors.textPrimary }]}>Holidays</Text>
-          </TouchableOpacity>
-        </View>
+        <QuickNavGrid materialsCount={materialsCount} activitiesCount={activitiesCount} />
 
         {/* Bento Grid Header */}
         <View style={styles.sectionHeaderRow}>
           <View>
             <Text style={[styles.sectionTitle, { color: colors.textPrimary, marginBottom: 2 }]}>
               Academic Overview
-            </Text>
-            <Text style={[styles.sectionSubtitle, { color: colors.textMuted }]}>
-              Real-time progress & attendance
             </Text>
           </View>
           {loadingDashboard && <ActivityIndicator size="small" color={colors.primary} />}
@@ -443,7 +408,7 @@ export default function DashboardScreen() {
               <View style={[styles.bentoSmallIconBox, { backgroundColor: "#6366F120" }]}>
                 <Ionicons name="calendar-outline" size={20} color="#6366F1" />
               </View>
-              <Text style={[styles.bentoHalfNumber, { color: "#6366F1" }]}>{attendancePercent}%</Text>
+              <Text style={[styles.bentoHalfNumber, { color: "#6366F1" }]}>{attendanceDisplay}</Text>
               <Text style={[styles.bentoHalfLabel, { color: isDark ? "#C7D2FE" : "#4338CA" }]}>
                 Attendance
               </Text>
@@ -467,31 +432,35 @@ export default function DashboardScreen() {
             </Text>
           </View>
         ) : (
-          todayClasses.map((cls, idx) => (
-            <View
-              key={idx}
-              style={[styles.classCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-            >
-              <View style={[styles.periodBox, { backgroundColor: colors.primaryLight }]}>
-                <Text style={[styles.periodText, { color: colors.primary }]}>{cls.period || `P${idx + 1}`}</Text>
-              </View>
-              <View style={styles.classDetails}>
-                <Text style={[styles.className, { color: colors.textPrimary }]}>
-                  {cls.subject_name}
-                </Text>
-                {(cls.teacher_name || cls.room) ? (
-                  <Text style={[styles.classTeacher, { color: colors.textMuted }]}>
-                    {[cls.teacher_name, cls.room ? `Room ${cls.room}` : ""].filter(Boolean).join(" • ")}
+          todayClasses.map((cls, idx) => {
+            const roomLabel = cls.room || cls.room_no || cls.room_number;
+            const timeLabel = formatTimeRange(cls.start_time, cls.end_time);
+            return (
+              <View
+                key={cls.id ?? idx}
+                style={[styles.classCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
+              >
+                <View style={[styles.periodBox, { backgroundColor: colors.primaryLight }]}>
+                  <Text style={[styles.periodText, { color: colors.primary }]}>{cls.period || `P${idx + 1}`}</Text>
+                </View>
+                <View style={styles.classDetails}>
+                  <Text style={[styles.className, { color: colors.textPrimary }]}>
+                    {cls.subject_name || "—"}
+                  </Text>
+                  {(cls.teacher_name || roomLabel) ? (
+                    <Text style={[styles.classTeacher, { color: colors.textMuted }]}>
+                      {[cls.teacher_name, roomLabel ? `Room ${roomLabel}` : ""].filter(Boolean).join(" • ")}
+                    </Text>
+                  ) : null}
+                </View>
+                {timeLabel ? (
+                  <Text style={[styles.classTime, { color: colors.textSecondary }]}>
+                    {timeLabel}
                   </Text>
                 ) : null}
               </View>
-              {cls.start_time && (
-                <Text style={[styles.classTime, { color: colors.textSecondary }]}>
-                  {cls.start_time} - {cls.end_time || ""}
-                </Text>
-              )}
-            </View>
-          ))
+            );
+          })
         )}
 
         {/* School Notices Section */}
@@ -510,74 +479,54 @@ export default function DashboardScreen() {
             </Text>
           </View>
         ) : (
-          notices.map((notice) => (
-            <TouchableOpacity
-              key={notice.id}
-              style={[styles.noticeCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-              onPress={() => setSelectedNotice(notice)}
-              activeOpacity={0.8}
-            >
-              <View style={styles.noticeHeader}>
-                <View style={[styles.noticePill, { backgroundColor: colors.primaryLight }]}>
-                  <Ionicons name="megaphone-outline" size={12} color={colors.primary} />
-                  <Text style={[styles.noticePillText, { color: colors.primary }]}>NOTICE</Text>
+          notices.map((notice, idx) => {
+            const formattedDate = formatDisplayDate(
+              notice.publish_on || notice.notice_date || notice.created_at
+            );
+            const cleanMessage = stripHtml(notice.message);
+            return (
+              <TouchableOpacity
+                key={notice.id ?? idx}
+                style={[styles.noticeCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
+                onPress={() => setSelectedNotice(notice)}
+                activeOpacity={0.8}
+              >
+                <View style={styles.noticeHeader}>
+                  <View style={[styles.noticePill, { backgroundColor: colors.primaryLight }]}>
+                    <Ionicons name="megaphone-outline" size={12} color={colors.primary} />
+                    <Text style={[styles.noticePillText, { color: colors.primary }]}>NOTICE</Text>
+                  </View>
+                  {!!formattedDate && (
+                    <Text style={[styles.noticeDate, { color: colors.textMuted }]}>
+                      {formattedDate}
+                    </Text>
+                  )}
                 </View>
-                <Text style={[styles.noticeDate, { color: colors.textMuted }]}>
-                  {notice.notice_date || ""}
-                </Text>
-              </View>
 
-              <Text style={[styles.noticeTitle, { color: colors.textPrimary }]} numberOfLines={1}>
-                {notice.title}
-              </Text>
-              <Text style={[styles.noticeMessage, { color: colors.textSecondary }]} numberOfLines={2}>
-                {notice.message}
-              </Text>
-            </TouchableOpacity>
-          ))
+                <Text style={[styles.noticeTitle, { color: colors.textPrimary }]} numberOfLines={1}>
+                  {notice.title}
+                </Text>
+                <Text style={[styles.noticeMessage, { color: colors.textSecondary }]} numberOfLines={2}>
+                  {cleanMessage}
+                </Text>
+              </TouchableOpacity>
+            );
+          })
         )}
       </ScrollView>
 
-      {/* Notice Detail Modal */}
-      {selectedNotice && (
-        <Modal
-          visible={!!selectedNotice}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setSelectedNotice(null)}
-        >
-          <View style={styles.modalOverlay}>
-            <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-              <View style={styles.modalHeader}>
-                <View style={[styles.noticePill, { backgroundColor: colors.primaryLight }]}>
-                  <Ionicons name="megaphone-outline" size={14} color={colors.primary} />
-                  <Text style={[styles.noticePillText, { color: colors.primary }]}>
-                    {selectedNotice.notice_date}
-                  </Text>
-                </View>
-                <TouchableOpacity onPress={() => setSelectedNotice(null)}>
-                  <Ionicons name="close-circle-outline" size={26} color={colors.textMuted} />
-                </TouchableOpacity>
-              </View>
+      <NoticeDetailModal notice={selectedNotice} onClose={() => setSelectedNotice(null)} />
 
-              <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>{selectedNotice.title}</Text>
-
-              <ScrollView style={styles.modalBody}>
-                <Text style={[styles.modalMessage, { color: colors.textSecondary }]}>
-                  {selectedNotice.message}
-                </Text>
-              </ScrollView>
-
-              <TouchableOpacity
-                style={[styles.closeModalBtn, { backgroundColor: colors.primary }]}
-                onPress={() => setSelectedNotice(null)}
-              >
-                <Text style={styles.closeModalBtnText}>Close Notice</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </Modal>
-      )}
+      <EditProfileModal
+        visible={editModalVisible}
+        sourceStudent={editSourceStudent}
+        studentName={studentName}
+        rawPicture={rawPicture}
+        emailAddress={studentEmail || "—"}
+        contactNumber={studentContactNumber}
+        onClose={() => setEditModalVisible(false)}
+        onSaved={handleProfileSaved}
+      />
     </SafeAreaView>
   );
 }
@@ -590,36 +539,13 @@ const styles = StyleSheet.create({
     padding: 16,
     paddingBottom: 32,
   },
-  loadingCenterContainer: {
+  stateCenterContainer: {
     flex: 1,
     justifyContent: "center",
-    alignItems: "center",
-    padding: 24,
-  },
-  loadingTitle: {
-    fontSize: 18,
-    fontWeight: "700",
-    marginTop: 16,
-  },
-  loadingSubtitle: {
-    fontSize: 13,
-    marginTop: 6,
-    textAlign: "center",
-  },
-  retryBtn: {
-    flexDirection: "row",
-    alignItems: "center",
     paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: 20,
-    gap: 6,
-  },
-  retryBtnText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "600",
   },
   heroBanner: {
+    position: "relative",
     borderRadius: 20,
     padding: 20,
     marginBottom: 20,
@@ -628,6 +554,23 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.15,
     shadowRadius: 10,
+  },
+  heroEditBtn: {
+    position: "absolute",
+    top: 14,
+    right: 14,
+    zIndex: 2,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.14)",
+    borderColor: "rgba(255, 255, 255, 0.22)",
+    borderWidth: 1,
+  },
+  heroTopHeaderClearance: {
+    paddingRight: 42,
   },
   heroTopRow: {
     flexDirection: "row",
@@ -645,17 +588,6 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: "rgba(255, 255, 255, 0.3)",
     backgroundColor: "#334155",
-  },
-  onlineDot: {
-    position: "absolute",
-    bottom: 2,
-    right: 2,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: "#10B981",
-    borderWidth: 2,
-    borderColor: "#0F172A",
   },
   heroMainInfo: {
     flex: 1,
@@ -682,7 +614,19 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 16,
     fontWeight: "600",
+    marginBottom: 4,
+  },
+  heroSchoolRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     marginBottom: 6,
+  },
+  heroSchoolText: {
+    flex: 1,
+    color: "rgba(255, 255, 255, 0.88)",
+    fontSize: 12.5,
+    fontWeight: "600",
   },
   heroMetaRow: {
     flexDirection: "row",
@@ -719,36 +663,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "700",
     marginBottom: 12,
-  },
-  sectionSubtitle: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-  quickNavGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 10,
-    marginBottom: 20,
-  },
-  quickNavCard: {
-    width: "31%",
-    borderRadius: 14,
-    borderWidth: 1,
-    paddingVertical: 14,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  quickNavCircle: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 8,
-  },
-  quickNavLabel: {
-    fontSize: 12,
-    fontWeight: "700",
   },
   sectionHeaderRow: {
     flexDirection: "row",
@@ -939,47 +853,5 @@ const styles = StyleSheet.create({
   noticeMessage: {
     fontSize: 13,
     lineHeight: 18,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.5)",
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 20,
-  },
-  modalCard: {
-    width: "100%",
-    maxHeight: "80%",
-    borderRadius: 20,
-    borderWidth: 1,
-    padding: 20,
-  },
-  modalHeader: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 12,
-  },
-  modalTitle: {
-    fontSize: 17,
-    fontWeight: "700",
-    marginBottom: 12,
-  },
-  modalBody: {
-    marginBottom: 16,
-  },
-  modalMessage: {
-    fontSize: 14,
-    lineHeight: 22,
-  },
-  closeModalBtn: {
-    paddingVertical: 12,
-    borderRadius: 10,
-    alignItems: "center",
-  },
-  closeModalBtnText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "600",
   },
 });

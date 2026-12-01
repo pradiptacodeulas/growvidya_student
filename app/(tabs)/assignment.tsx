@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useMemo, useCallback } from "react";
 import {
   StyleSheet,
   Text,
   View,
+  FlatList,
   ScrollView,
+  TextInput,
   TouchableOpacity,
   ActivityIndicator,
   RefreshControl,
@@ -11,215 +13,459 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
+import { useFocusEffect } from "@react-navigation/native";
 import { useTheme } from "../../context/ThemeContext";
 import { useApp } from "../../context/AppContext";
 import { useAuth } from "../../context/AuthContext";
-import { AssignmentItem } from "../../services/assignmentService";
+import {
+  AssignmentItem,
+  AssignmentStatus,
+  parseLocalDate,
+} from "../../services/assignmentService";
+import { AssignmentCard } from "../../components/assignment/AssignmentCard";
+import {
+  EmptyState,
+  ErrorState,
+  InlineErrorBanner,
+  LoadingState,
+} from "../../components/common/StateView";
+import {
+  AssignmentLifecycle,
+  deriveAssignmentLifecycle,
+} from "../../utils/assignmentHelpers";
 
-type FilterType = "all" | "pending" | "attempted" | "expired";
+type StatusFilter = "All" | AssignmentStatus;
+
+interface AssignmentListEntry {
+  item: AssignmentItem;
+  lifecycle: AssignmentLifecycle;
+  dueTimestamp: number;
+}
+
+const STATUS_FILTERS: StatusFilter[] = [
+  "All",
+  "Pending",
+  "In Progress",
+  "Attempted",
+  "Scheduled",
+  "Expired",
+];
+
+const getDueTimestamp = (item: AssignmentItem): number => {
+  if (item.end_datetime) {
+    const parsedEnd = parseLocalDate(item.end_datetime);
+    if (parsedEnd && Number.isFinite(parsedEnd.getTime())) {
+      return parsedEnd.getTime();
+    }
+  }
+
+  const baseDate = parseLocalDate(item.due_date);
+  if (!baseDate || !Number.isFinite(baseDate.getTime())) {
+    return 0;
+  }
+
+  const result = new Date(
+    baseDate.getFullYear(),
+    baseDate.getMonth(),
+    baseDate.getDate(),
+    23,
+    59,
+    59,
+    999
+  );
+
+  if (item.end_time) {
+    const parts = String(item.end_time).trim().split(":");
+    const hh = Number(parts[0]);
+    const mm = Number(parts[1] ?? 0);
+    const ss = Number(parts[2] ?? 59);
+    if (Number.isFinite(hh) && Number.isFinite(mm)) {
+      result.setHours(hh, mm, Number.isFinite(ss) ? ss : 59, 999);
+    }
+  }
+
+  return result.getTime();
+};
+
+const compareIdsDesc = (
+  aId: number | string,
+  bId: number | string
+): number => {
+  const aStr = String(aId ?? "").trim();
+  const bStr = String(bId ?? "").trim();
+  const aNum = aStr !== "" ? Number(aStr) : Number.NaN;
+  const bNum = bStr !== "" ? Number(bStr) : Number.NaN;
+
+  if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+    if (bNum !== aNum) return bNum - aNum;
+  }
+  return bStr.localeCompare(aStr);
+};
 
 export default function AssignmentScreen() {
-  const { colors, isDark } = useTheme();
+  const { colors } = useTheme();
   const router = useRouter();
-  const { apiAssignments, loadingAssignments, fetchAssignments } = useApp();
+  const {
+    apiAssignments,
+    loadingAssignments,
+    assignmentsError,
+    fetchAssignments,
+  } = useApp();
   const { token } = useAuth();
-  const [activeFilter, setActiveFilter] = useState<FilterType>("all");
 
-  useEffect(() => {
-    if (token) {
-      fetchAssignments();
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedSubject, setSelectedSubject] = useState<string>("All");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("All");
+  const [refreshing, setRefreshing] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (token) {
+        fetchAssignments();
+      }
+    }, [token, fetchAssignments])
+  );
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await fetchAssignments();
+    } finally {
+      setRefreshing(false);
     }
-  }, [token, fetchAssignments]);
+  }, [fetchAssignments]);
 
-  const filteredAssignments = apiAssignments.filter((item) => {
-    const isAttempted = item.status === "Attempted" || item.attempt_id != null;
-    const isExpired = item.status === "Expired" || item.is_expired;
+  const enrichedAssignments = useMemo<AssignmentListEntry[]>(
+    () =>
+      apiAssignments.map((item) => ({
+        item,
+        lifecycle: deriveAssignmentLifecycle(item),
+        dueTimestamp: getDueTimestamp(item),
+      })),
+    [apiAssignments]
+  );
 
-    if (activeFilter === "all") return true;
-    if (activeFilter === "attempted") return isAttempted;
-    if (activeFilter === "pending") return !isAttempted && !isExpired;
-    if (activeFilter === "expired") return !isAttempted && isExpired;
-    return true;
-  });
-
-  const handleOpenDetail = (item: AssignmentItem) => {
-    router.push({
-      pathname: "/assignment-detail",
-      params: {
-        id: String(item.id),
-        title: item.title,
-        subject: item.subject_name,
-        status: item.status,
-        score: item.score_percentage != null ? String(item.score_percentage) : "",
-      },
+  const subjects = useMemo(() => {
+    const set = new Set<string>();
+    enrichedAssignments.forEach(({ item }) => {
+      const name = (item.subject_name || "").trim();
+      if (name) set.add(name);
     });
-  };
+    return ["All", ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [enrichedAssignments]);
+
+  const effectiveSubject = subjects.includes(selectedSubject)
+    ? selectedSubject
+    : "All";
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<StatusFilter, number> = {
+      All: enrichedAssignments.length,
+      Pending: 0,
+      "In Progress": 0,
+      Attempted: 0,
+      Scheduled: 0,
+      Expired: 0,
+    };
+    enrichedAssignments.forEach(({ lifecycle }) => {
+      counts[lifecycle.displayStatus] += 1;
+    });
+    return counts;
+  }, [enrichedAssignments]);
+
+  const filteredAssignments = useMemo(() => {
+    const term = searchQuery.trim().toLowerCase();
+
+    return enrichedAssignments
+      .filter(({ item, lifecycle }) => {
+        if (
+          statusFilter !== "All" &&
+          lifecycle.displayStatus !== statusFilter
+        ) {
+          return false;
+        }
+
+        if (
+          effectiveSubject !== "All" &&
+          (item.subject_name || "").trim() !== effectiveSubject
+        ) {
+          return false;
+        }
+
+        if (term) {
+          const title = (item.title || "").toLowerCase();
+          const subject = (item.subject_name || "").toLowerCase();
+          const typeName = (
+            item.type_name ||
+            item.assignment_type ||
+            ""
+          ).toLowerCase();
+          if (
+            !title.includes(term) &&
+            !subject.includes(term) &&
+            !typeName.includes(term)
+          ) {
+            return false;
+          }
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        if (b.dueTimestamp !== a.dueTimestamp) {
+          return b.dueTimestamp - a.dueTimestamp;
+        }
+        return compareIdsDesc(a.item.id, b.item.id);
+      });
+  }, [enrichedAssignments, searchQuery, effectiveSubject, statusFilter]);
+
+  const navigateToAttempt = useCallback(
+    (item: AssignmentItem) => {
+      router.push({
+        pathname: "/assignment-attempt",
+        params: {
+          id: String(item.id),
+          title: item.title,
+        },
+      });
+    },
+    [router]
+  );
+
+  const navigateToResult = useCallback(
+    (item: AssignmentItem) => {
+      router.push({
+        pathname: "/assignment-result",
+        params: {
+          id: String(item.id),
+          title: item.title,
+        },
+      });
+    },
+    [router]
+  );
+
+  const renderAssignmentCard = useCallback(
+    ({ item: entry }: { item: AssignmentListEntry }) => (
+      <AssignmentCard
+        item={entry.item}
+        lifecycle={entry.lifecycle}
+        onAttempt={navigateToAttempt}
+        onViewResult={navigateToResult}
+      />
+    ),
+    [navigateToAttempt, navigateToResult]
+  );
+
+  const hasFilters =
+    Boolean(searchQuery.trim()) ||
+    effectiveSubject !== "All" ||
+    statusFilter !== "All";
+
+  const resetFilters = useCallback(() => {
+    setSearchQuery("");
+    setSelectedSubject("All");
+    setStatusFilter("All");
+  }, []);
+
+  const listEmptyElement = useMemo(() => {
+    if (loadingAssignments && apiAssignments.length === 0) {
+      return <LoadingState message="Loading assignments..." />;
+    }
+
+    if (assignmentsError && apiAssignments.length === 0) {
+      return (
+        <ErrorState
+          title="Failed to Load Assignments"
+          message={assignmentsError}
+          onRetry={() => fetchAssignments()}
+        />
+      );
+    }
+
+    return (
+      <EmptyState
+        icon="document-text-outline"
+        title="No Assignments Found"
+        subtitle={
+          hasFilters
+            ? "No assignments match your current search or filters."
+            : "No published assignments are available for your class yet."
+        }
+        actionLabel={hasFilters ? "Reset Filters" : undefined}
+        onAction={hasFilters ? resetFilters : undefined}
+      />
+    );
+  }, [
+    loadingAssignments,
+    apiAssignments.length,
+    assignmentsError,
+    hasFilters,
+    fetchAssignments,
+    resetFilters,
+  ]);
+
+  const showHeaderSpinner =
+    loadingAssignments && apiAssignments.length > 0 && !refreshing;
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["left", "right"]}>
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.background }]}
+      edges={["top", "left", "right"]}
+    >
       {/* Header */}
       <View style={styles.header}>
         <View style={styles.headerRow}>
-          <View>
-            <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Assignments & Homework</Text>
-            <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
-              Track your active tasks, quiz attempts and scores
+          <View style={styles.headerTitleWrap}>
+            <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
+              Assignments & Homework
             </Text>
           </View>
-          {loadingAssignments && <ActivityIndicator size="small" color={colors.primary} />}
+          {showHeaderSpinner && (
+            <ActivityIndicator size="small" color={colors.primary} />
+          )}
         </View>
       </View>
 
-      {/* Filter Tabs */}
-      <View style={styles.filterContainer}>
-        {(["all", "pending", "attempted", "expired"] as FilterType[]).map((filter) => {
-          const isActive = activeFilter === filter;
-          return (
+      {/* Search Bar */}
+      <View style={styles.searchWrapper}>
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.inputBg,
+              borderColor: colors.inputBorder,
+            },
+          ]}
+        >
+          <Ionicons name="search-outline" size={18} color={colors.textMuted} />
+          <TextInput
+            style={[styles.searchInput, { color: colors.textPrimary }]}
+            placeholder="Search by title or subject..."
+            placeholderTextColor={colors.textMuted}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            returnKeyType="search"
+          />
+          {searchQuery.length > 0 && (
             <TouchableOpacity
-              key={filter}
-              style={[
-                styles.filterChip,
-                {
-                  backgroundColor: isActive ? colors.primary : colors.surfaceSubtle,
-                  borderColor: isActive ? colors.primary : colors.border,
-                },
-              ]}
-              onPress={() => setActiveFilter(filter)}
+              onPress={() => setSearchQuery("")}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
-              <Text
-                style={[
-                  styles.filterChipText,
-                  { color: isActive ? "#FFFFFF" : colors.textSecondary },
-                ]}
-              >
-                {filter.charAt(0).toUpperCase() + filter.slice(1)}
-              </Text>
+              <Ionicons name="close-circle" size={18} color={colors.textMuted} />
             </TouchableOpacity>
-          );
-        })}
+          )}
+        </View>
       </View>
 
-      {/* Assignment List */}
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
+      {/* Status Filter Chips */}
+      <View style={styles.chipsSection}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipsRow}
+        >
+          {STATUS_FILTERS.map((filter) => {
+            const isActive = statusFilter === filter;
+            const count = statusCounts[filter];
+            return (
+              <TouchableOpacity
+                key={filter}
+                style={[
+                  styles.filterChip,
+                  {
+                    backgroundColor: isActive
+                      ? colors.primary
+                      : colors.surfaceSubtle,
+                    borderColor: isActive ? colors.primary : colors.border,
+                  },
+                ]}
+                onPress={() => setStatusFilter(filter)}
+                activeOpacity={0.75}
+              >
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    { color: isActive ? "#FFFFFF" : colors.textSecondary },
+                  ]}
+                >
+                  {filter} ({count})
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      </View>
+
+      {/* Dynamic Subject Filter Chips */}
+      {subjects.length > 1 && (
+        <View style={styles.subjectChipsSection}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chipsRow}
+          >
+            {subjects.map((subject) => {
+              const isActive = effectiveSubject === subject;
+              return (
+                <TouchableOpacity
+                  key={subject}
+                  style={[
+                    styles.subjectChip,
+                    {
+                      backgroundColor: isActive
+                        ? colors.primaryLight
+                        : colors.surface,
+                      borderColor: isActive ? colors.primary : colors.border,
+                    },
+                  ]}
+                  onPress={() => setSelectedSubject(subject)}
+                  activeOpacity={0.75}
+                >
+                  <Text
+                    style={[
+                      styles.subjectChipText,
+                      {
+                        color: isActive ? colors.primary : colors.textSecondary,
+                        fontWeight: isActive ? "700" : "500",
+                      },
+                    ]}
+                  >
+                    {subject === "All" ? "All Subjects" : subject}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </View>
+      )}
+
+      {/* Inline error banner when stale data exists */}
+      {Boolean(assignmentsError) && apiAssignments.length > 0 && (
+        <InlineErrorBanner
+          message={assignmentsError!}
+          onRetry={() => fetchAssignments()}
+        />
+      )}
+
+      {/* Assignment FlatList */}
+      <FlatList
+        data={filteredAssignments}
+        keyExtractor={(entry) => String(entry.item.id)}
+        renderItem={renderAssignmentCard}
+        contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        ListEmptyComponent={listEmptyElement}
         refreshControl={
           <RefreshControl
-            refreshing={loadingAssignments}
-            onRefresh={() => fetchAssignments()}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
             colors={[colors.primary]}
             tintColor={colors.primary}
           />
         }
-      >
-        {filteredAssignments.length === 0 ? (
-          <View style={[styles.emptyContainer, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
-            <Ionicons name="document-text-outline" size={48} color={colors.textMuted} />
-            <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>No Assignments Found</Text>
-            <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-              {`There are no assignments matching the "${activeFilter}" filter.`}
-            </Text>
-          </View>
-        ) : (
-          filteredAssignments.map((item) => {
-            const hasAttempted = item.status === "Attempted" || item.attempt_id != null;
-            const isExpired = item.status === "Expired" || item.is_expired;
-            const scorePercent = item.score_percentage;
-
-            return (
-              <TouchableOpacity
-                key={item.id}
-                style={[styles.card, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                onPress={() => handleOpenDetail(item)}
-                activeOpacity={0.8}
-              >
-                <View style={styles.cardTop}>
-                  <View style={[styles.typeBadge, { backgroundColor: colors.primaryLight }]}>
-                    <Text style={[styles.typeText, { color: colors.primary }]}>
-                      {item.type_name || item.assignment_type || "Homework"}
-                    </Text>
-                  </View>
-
-                  <View
-                    style={[
-                      styles.statusBadge,
-                      {
-                        backgroundColor: hasAttempted
-                          ? isDark ? "#064E3B" : "#ECFDF5"
-                          : isExpired
-                          ? isDark ? "#7F1D1D" : "#FEE2E2"
-                          : isDark ? "#78350F" : "#FEF3C7",
-                      },
-                    ]}
-                  >
-                    <Ionicons
-                      name={
-                        hasAttempted
-                          ? "checkmark-circle"
-                          : isExpired
-                          ? "alert-circle"
-                          : "time-outline"
-                      }
-                      size={14}
-                      color={
-                        hasAttempted
-                          ? "#10B981"
-                          : isExpired
-                          ? "#EF4444"
-                          : "#F59E0B"
-                      }
-                    />
-                    <Text
-                      style={[
-                        styles.statusText,
-                        {
-                          color: hasAttempted
-                            ? "#10B981"
-                            : isExpired
-                            ? "#EF4444"
-                            : "#F59E0B",
-                        },
-                      ]}
-                    >
-                      {item.status}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Title and Subject */}
-                <Text style={[styles.title, { color: colors.textPrimary }]}>{item.title}</Text>
-                <Text style={[styles.subject, { color: colors.primary }]}>
-                  {item.subject_name || "General"}
-                </Text>
-
-                {/* Details Footer */}
-                <View style={[styles.cardFooter, { borderTopColor: colors.border }]}>
-                  <View style={styles.footerItem}>
-                    <Ionicons name="calendar-outline" size={14} color={colors.textMuted} />
-                    <Text style={[styles.footerText, { color: colors.textMuted }]}>
-                      Due: {item.due_date || "No deadline"}
-                    </Text>
-                  </View>
-
-                  {hasAttempted && scorePercent != null ? (
-                    <View style={[styles.scoreBadge, { backgroundColor: "#10B98120" }]}>
-                      <Ionicons name="trophy-outline" size={13} color="#10B981" />
-                      <Text style={styles.scoreText}>Score: {Math.round(Number(scorePercent))}%</Text>
-                    </View>
-                  ) : (
-                    <View style={styles.actionPrompt}>
-                      <Text style={[styles.actionText, { color: colors.primary }]}>
-                        {hasAttempted ? "View Result" : "Start Task"}
-                      </Text>
-                      <Ionicons name="chevron-forward" size={14} color={colors.primary} />
-                    </View>
-                  )}
-                </View>
-              </TouchableOpacity>
-            );
-          })
-        )}
-      </ScrollView>
+      />
     </SafeAreaView>
   );
 }
@@ -231,29 +477,51 @@ const styles = StyleSheet.create({
   header: {
     paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 8,
+    paddingBottom: 6,
   },
   headerRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
+  headerTitleWrap: {
+    flex: 1,
+  },
   headerTitle: {
-    fontSize: 22,
+    fontSize: 21,
     fontWeight: "700",
   },
-  headerSubtitle: {
-    fontSize: 13,
-    marginTop: 2,
-  },
-  filterContainer: {
-    flexDirection: "row",
+  searchWrapper: {
     paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingTop: 8,
+    paddingBottom: 6,
+  },
+  searchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    height: 42,
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
+  },
+  chipsSection: {
+    paddingVertical: 6,
+  },
+  subjectChipsSection: {
+    paddingBottom: 6,
+  },
+  chipsRow: {
+    paddingHorizontal: 16,
     gap: 8,
   },
   filterChip: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 13,
     paddingVertical: 6,
     borderRadius: 20,
     borderWidth: 1,
@@ -262,111 +530,19 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
   },
-  scrollContent: {
+  subjectChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  subjectChipText: {
+    fontSize: 12,
+  },
+  listContent: {
     padding: 16,
+    paddingTop: 8,
     paddingBottom: 32,
-  },
-  card: {
-    borderRadius: 16,
-    borderWidth: 1,
-    padding: 16,
-    marginBottom: 12,
-    elevation: 2,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.06,
-    shadowRadius: 6,
-  },
-  cardTop: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 10,
-  },
-  typeBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-  },
-  typeText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  statusBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 12,
-    gap: 4,
-  },
-  statusText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  title: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginBottom: 4,
-  },
-  subject: {
-    fontSize: 13,
-    fontWeight: "600",
-    marginBottom: 12,
-  },
-  cardFooter: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    borderTopWidth: 1,
-    paddingTop: 10,
-  },
-  footerItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  footerText: {
-    fontSize: 12,
-  },
-  scoreBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-    gap: 4,
-  },
-  scoreText: {
-    color: "#10B981",
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  actionPrompt: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-  },
-  actionText: {
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  emptyContainer: {
-    padding: 32,
-    borderRadius: 16,
-    borderWidth: 1,
-    alignItems: "center",
-    marginTop: 40,
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginTop: 12,
-  },
-  emptySubtitle: {
-    fontSize: 13,
-    textAlign: "center",
-    marginTop: 4,
-    lineHeight: 18,
+    flexGrow: 1,
   },
 });

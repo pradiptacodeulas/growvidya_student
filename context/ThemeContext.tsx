@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Palette, ThemeType, ThemeColors } from '../constants/theme';
 
@@ -17,13 +17,20 @@ const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 1. Default theme is strictly 'light'
   const [theme, setTheme] = useState<ThemeType>('light');
+  const themeRef = useRef<ThemeType>('light');
+
+  useEffect(() => {
+    themeRef.current = theme;
+  }, [theme]);
 
   // 2. Load persisted theme on app boot
   useEffect(() => {
+    let isMounted = true;
     const loadStoredTheme = async () => {
       try {
         const storedTheme = await AsyncStorage.getItem(THEME_STORAGE_KEY);
-        if (storedTheme === 'dark' || storedTheme === 'light') {
+        if (isMounted && (storedTheme === 'dark' || storedTheme === 'light')) {
+          themeRef.current = storedTheme;
           setTheme(storedTheme);
         }
       } catch (e) {
@@ -32,35 +39,42 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     loadStoredTheme();
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
-  // 3. Persist on toggle
-  const toggleTheme = () => {
-    setTheme((prev) => {
-      const next: ThemeType = prev === 'light' ? 'dark' : 'light';
-      AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch((e) => {
-        console.warn('Failed to persist theme mode:', e);
-      });
-      return next;
+  // 3. Persist on toggle (side-effect kept outside React state updater)
+  const toggleTheme = useCallback(() => {
+    const next: ThemeType = themeRef.current === 'light' ? 'dark' : 'light';
+    themeRef.current = next;
+    setTheme(next);
+    AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch((e) => {
+      console.warn('Failed to persist theme mode:', e);
     });
-  };
+  }, []);
 
   // 4. Persist on explicit mode change
-  const setThemeMode = (mode: ThemeType) => {
+  const setThemeMode = useCallback((mode: ThemeType) => {
+    themeRef.current = mode;
     setTheme(mode);
     AsyncStorage.setItem(THEME_STORAGE_KEY, mode).catch((e) => {
       console.warn('Failed to persist theme mode:', e);
     });
-  };
+  }, []);
 
-  const colors = Palette[theme];
-  const isDark = theme === 'dark';
-
-  return (
-    <ThemeContext.Provider value={{ theme, colors, isDark, toggleTheme, setThemeMode }}>
-      {children}
-    </ThemeContext.Provider>
+  const contextValue = useMemo<ThemeContextType>(
+    () => ({
+      theme,
+      colors: Palette[theme],
+      isDark: theme === 'dark',
+      toggleTheme,
+      setThemeMode,
+    }),
+    [theme, toggleTheme, setThemeMode]
   );
+
+  return <ThemeContext.Provider value={contextValue}>{children}</ThemeContext.Provider>;
 };
 
 export const useTheme = () => {

@@ -1,22 +1,27 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   StyleSheet,
   Text,
   View,
   ScrollView,
   TouchableOpacity,
-  ActivityIndicator,
   RefreshControl,
-  TextInput,
-  Modal,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
 import { useTheme } from "../context/ThemeContext";
 import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
 import { SyllabusItem } from "../services/dashboardService";
+import { ScreenHeader } from "../components/common/ScreenHeader";
+import { AppBottomSheet } from "../components/common/AppBottomSheet";
+import { FilterRowConfig, SearchFilterBar } from "../components/common/SearchFilterBar";
+import {
+  EmptyState,
+  ErrorState,
+  InlineErrorBanner,
+  LoadingState,
+} from "../components/common/StateView";
 
 type StatusFilterType = "all" | "1" | "2" | "3";
 
@@ -27,39 +32,166 @@ const STATUS_FILTERS: { key: StatusFilterType; label: string }[] = [
   { key: "3", label: "Complete" },
 ];
 
+const getNormalizedStatusKey = (status?: number | string | null): "1" | "2" | "3" => {
+  const s = Number(status);
+  if (s === 3) return "3";
+  if (s === 2) return "2";
+  return "1";
+};
+
 export default function SyllabusScreen() {
   const { colors, isDark } = useTheme();
-  const { apiSyllabus, loadingSyllabus, fetchSyllabus, dashboardData } = useApp();
+  const { apiSyllabus, loadingSyllabus, syllabusError, fetchSyllabus, dashboardData } = useApp();
   const { user, token } = useAuth();
 
   const [selectedSubject, setSelectedSubject] = useState<string>("all");
   const [selectedStatus, setSelectedStatus] = useState<StatusFilterType>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedItem, setSelectedItem] = useState<SyllabusItem | null>(null);
+  const [lastSelectedItem, setLastSelectedItem] = useState<SyllabusItem | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const isMountedRef = useRef(true);
+  const loadingSyllabusRef = useRef(loadingSyllabus);
+  loadingSyllabusRef.current = loadingSyllabus;
 
   useEffect(() => {
-    if (token) {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedItem) {
+      setLastSelectedItem(selectedItem);
+    }
+  }, [selectedItem]);
+
+  const activeSheetItem = selectedItem ?? lastSelectedItem;
+
+  const studentClassName =
+    dashboardData?.student?.class_name || user?.class_name || "-";
+  const currentAcademicYearId =
+    dashboardData?.student?.academic_year ?? user?.academic_year ?? null;
+  const currentAcademicYearName =
+    String(dashboardData?.student?.academic_year_name || user?.academic_year_name || "")
+      .trim()
+      .toLowerCase();
+
+  const getItemClassName = useCallback(
+    (item: SyllabusItem): string => {
+      if (item.class_name && String(item.class_name).trim() !== "") {
+        return String(item.class_name).trim();
+      }
+      if (
+        item.academic_year !== undefined &&
+        item.academic_year !== null &&
+        String(item.academic_year).trim() !== "" &&
+        currentAcademicYearId !== null &&
+        String(item.academic_year) !== String(currentAcademicYearId)
+      ) {
+        return "-";
+      }
+      const itemYearName = String(item.academic_year_name || "").trim().toLowerCase();
+      if (itemYearName && currentAcademicYearName && itemYearName !== currentAcademicYearName) {
+        return "-";
+      }
+      return studentClassName;
+    },
+    [studentClassName, currentAcademicYearId, currentAcademicYearName]
+  );
+
+  const getStatusMeta = useCallback(
+    (status?: number | string) => {
+      const key = getNormalizedStatusKey(status);
+      if (key === "3") {
+        return {
+          label: "Complete",
+          icon: "checkmark-circle" as const,
+          color: "#10B981",
+          bg: isDark ? "#064E3B" : "#ECFDF5",
+        };
+      }
+      if (key === "2") {
+        return {
+          label: "Progress",
+          icon: "sync-circle" as const,
+          color: "#0284C7",
+          bg: isDark ? "#0C4A6E" : "#E0F2FE",
+        };
+      }
+      return {
+        label: "Pending",
+        icon: "time-outline" as const,
+        color: "#EF4444",
+        bg: isDark ? "#7F1D1D" : "#FEE2E2",
+      };
+    },
+    [isDark]
+  );
+
+  const handleOpenItem = useCallback((item: SyllabusItem) => {
+    setSelectedItem(item);
+  }, []);
+
+  const handleDismissSheet = useCallback(() => {
+    setSelectedItem(null);
+  }, []);
+
+  useEffect(() => {
+    if (token && !loadingSyllabusRef.current) {
       fetchSyllabus();
     }
   }, [token, fetchSyllabus]);
 
-  const studentClassName =
-    dashboardData?.student?.class_name || user?.class_name || user?.class_id || "-";
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await fetchSyllabus();
+    } finally {
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
+    }
+  }, [fetchSyllabus]);
 
   const subjectList = useMemo(() => {
-    const map = new Map<string, string>();
+    const byNormName = new Map<string, { id: string; name: string; ids: Set<string> }>();
     apiSyllabus.forEach((item) => {
-      if (item.subject_name) {
-        const key = String(item.subject_id || item.subject_name);
-        map.set(key, item.subject_name);
+      const displayName = String(item.subject_name || "").trim();
+      if (!displayName) return;
+      const normName = displayName.toLowerCase();
+      const rawKey = String(item.subject_id ?? displayName);
+      const existing = byNormName.get(normName);
+      if (existing) {
+        existing.ids.add(rawKey);
+      } else {
+        byNormName.set(normName, {
+          id: rawKey,
+          name: displayName,
+          ids: new Set([rawKey]),
+        });
       }
     });
-    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+    return Array.from(byNormName.values());
   }, [apiSyllabus]);
 
+  // Reset stale subject selection if it disappears after refresh
+  useEffect(() => {
+    if (selectedSubject !== "all" && !subjectList.some((s) => s.id === selectedSubject)) {
+      setSelectedSubject("all");
+    }
+  }, [selectedSubject, subjectList]);
+
+  const selectedSubjectEntry = useMemo(
+    () => subjectList.find((s) => s.id === selectedSubject) || null,
+    [subjectList, selectedSubject]
+  );
+
   const filteredSyllabus = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
     return apiSyllabus.filter((item) => {
-      const q = searchQuery.toLowerCase().trim();
       if (q) {
         const subject = (item.subject_name || "").toLowerCase();
         const lesson = (item.lession || item.lesson || "").toLowerCase();
@@ -70,213 +202,86 @@ export default function SyllabusScreen() {
       }
 
       if (selectedSubject !== "all") {
-        const matchId = String(item.subject_id) === String(selectedSubject);
-        const matchName =
-          String(item.subject_name || "").toLowerCase() === String(selectedSubject).toLowerCase();
+        const itemKey = String(item.subject_id ?? item.subject_name ?? "");
+        const itemNormName = String(item.subject_name || "").trim().toLowerCase();
+        const matchId = selectedSubjectEntry
+          ? selectedSubjectEntry.ids.has(itemKey)
+          : itemKey === selectedSubject;
+        const matchName = selectedSubjectEntry
+          ? itemNormName === selectedSubjectEntry.name.toLowerCase()
+          : itemNormName === selectedSubject.toLowerCase();
         if (!matchId && !matchName) {
           return false;
         }
       }
 
       if (selectedStatus !== "all") {
-        if (String(item.status) !== String(selectedStatus)) {
+        if (getNormalizedStatusKey(item.status) !== selectedStatus) {
           return false;
         }
       }
 
       return true;
     });
-  }, [apiSyllabus, searchQuery, selectedSubject, selectedStatus]);
-
-  const getStatusMeta = (status?: number | string) => {
-    const s = Number(status);
-    if (s === 3) {
-      return {
-        label: "Complete",
-        icon: "checkmark-circle" as const,
-        color: "#10B981",
-        bg: isDark ? "#064E3B" : "#ECFDF5",
-      };
-    }
-    if (s === 2) {
-      return {
-        label: "Progress",
-        icon: "sync-circle" as const,
-        color: "#0284C7",
-        bg: isDark ? "#0C4A6E" : "#E0F2FE",
-      };
-    }
-    return {
-      label: "Pending",
-      icon: "time-outline" as const,
-      color: "#EF4444",
-      bg: isDark ? "#7F1D1D" : "#FEE2E2",
-    };
-  };
+  }, [apiSyllabus, searchQuery, selectedSubject, selectedSubjectEntry, selectedStatus]);
 
   const hasActiveFilters =
     selectedSubject !== "all" || selectedStatus !== "all" || searchQuery.trim().length > 0;
 
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     setSelectedSubject("all");
     setSelectedStatus("all");
     setSearchQuery("");
-  };
+  }, []);
+
+  const filterRows = useMemo<FilterRowConfig[]>(() => {
+    const rows: FilterRowConfig[] = [];
+    if (subjectList.length > 0) {
+      rows.push({
+        key: "subjects",
+        selectedKey: selectedSubject,
+        onSelect: setSelectedSubject,
+        variant: "solid",
+        options: [
+          { key: "all", label: "All Subjects" },
+          ...subjectList.map((subj) => ({ key: subj.id, label: subj.name })),
+        ],
+      });
+    }
+    rows.push({
+      key: "status",
+      selectedKey: selectedStatus,
+      onSelect: (key) => setSelectedStatus(key as StatusFilterType),
+      variant: "outline",
+      options: STATUS_FILTERS,
+      trailingAction: hasActiveFilters
+        ? { label: "Clear", onPress: clearFilters, icon: "close" }
+        : undefined,
+    });
+    return rows;
+  }, [subjectList, selectedSubject, selectedStatus, hasActiveFilters, clearFilters]);
+
+  const hideFilters = Boolean(syllabusError) && apiSyllabus.length === 0;
 
   return (
     <SafeAreaView
       style={[styles.container, { backgroundColor: colors.background }]}
-      edges={["top", "left", "right"]}
+      edges={["left", "right"]}
     >
-      {/* Top Header Bar with Back Button */}
-      <View
-        style={[
-          styles.headerBar,
-          { backgroundColor: colors.headerBg, borderBottomColor: colors.border },
-        ]}
-      >
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => router.back()}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <Ionicons name="chevron-back" size={26} color={colors.textPrimary} />
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>My Syllabus</Text>
-          <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
-            Subject-wise syllabus topics & progress
-          </Text>
-        </View>
-        {loadingSyllabus && <ActivityIndicator size="small" color={colors.primary} />}
-      </View>
+      <ScreenHeader title="My Syllabus" loading={loadingSyllabus && !refreshing} />
 
-      {/* Search Bar */}
-      <View style={styles.searchSection}>
-        <View
-          style={[
-            styles.searchInputWrapper,
-            { backgroundColor: colors.cardBg, borderColor: colors.border },
-          ]}
-        >
-          <Ionicons name="search-outline" size={18} color={colors.textMuted} />
-          <TextInput
-            style={[styles.searchInput, { color: colors.textPrimary }]}
-            placeholder="Search subject, lesson, or topic..."
-            placeholderTextColor={colors.textMuted}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={8}>
-              <Ionicons name="close-circle" size={18} color={colors.textMuted} />
-            </TouchableOpacity>
-          )}
-        </View>
-      </View>
-
-      {/* Subject Filter Chips */}
-      {subjectList.length > 0 && (
-        <View style={styles.subjectFilterWrapper}>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.filterScrollContent}
-          >
-            <TouchableOpacity
-              style={[
-                styles.filterChip,
-                {
-                  backgroundColor:
-                    selectedSubject === "all" ? colors.primary : colors.surfaceSubtle,
-                  borderColor: selectedSubject === "all" ? colors.primary : colors.border,
-                },
-              ]}
-              onPress={() => setSelectedSubject("all")}
-            >
-              <Text
-                style={[
-                  styles.filterChipText,
-                  { color: selectedSubject === "all" ? "#FFFFFF" : colors.textSecondary },
-                ]}
-              >
-                All Subjects
-              </Text>
-            </TouchableOpacity>
-
-            {subjectList.map((subj) => {
-              const isActive = selectedSubject === subj.id;
-              return (
-                <TouchableOpacity
-                  key={subj.id}
-                  style={[
-                    styles.filterChip,
-                    {
-                      backgroundColor: isActive ? colors.primary : colors.surfaceSubtle,
-                      borderColor: isActive ? colors.primary : colors.border,
-                    },
-                  ]}
-                  onPress={() => setSelectedSubject(subj.id)}
-                >
-                  <Text
-                    style={[
-                      styles.filterChipText,
-                      { color: isActive ? "#FFFFFF" : colors.textSecondary },
-                    ]}
-                  >
-                    {subj.name}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        </View>
+      {!hideFilters && (
+        <SearchFilterBar
+          searchQuery={searchQuery}
+          onChangeSearch={setSearchQuery}
+          placeholder="Search subject, lesson, or topic..."
+          filterRows={filterRows}
+        />
       )}
 
-      {/* Status Filter Row */}
-      <View style={styles.statusFilterRow}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.filterScrollContent}
-        >
-          {STATUS_FILTERS.map((st) => {
-            const isActive = selectedStatus === st.key;
-            return (
-              <TouchableOpacity
-                key={st.key}
-                style={[
-                  styles.statusChip,
-                  {
-                    backgroundColor: isActive ? colors.primaryLight : "transparent",
-                    borderColor: isActive ? colors.primary : colors.border,
-                  },
-                ]}
-                onPress={() => setSelectedStatus(st.key)}
-              >
-                <Text
-                  style={[
-                    styles.statusChipText,
-                    { color: isActive ? colors.primary : colors.textSecondary },
-                  ]}
-                >
-                  {st.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-
-          {hasActiveFilters && (
-            <TouchableOpacity
-              style={[styles.clearFilterBtn, { borderColor: "#EF4444" }]}
-              onPress={clearFilters}
-            >
-              <Ionicons name="close" size={13} color="#EF4444" />
-              <Text style={styles.clearFilterText}>Clear</Text>
-            </TouchableOpacity>
-          )}
-        </ScrollView>
-      </View>
+      {Boolean(syllabusError) && apiSyllabus.length > 0 && (
+        <InlineErrorBanner message={syllabusError} onRetry={() => fetchSyllabus()} />
+      )}
 
       {/* Main Content */}
       <ScrollView
@@ -284,8 +289,8 @@ export default function SyllabusScreen() {
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={loadingSyllabus}
-            onRefresh={() => fetchSyllabus()}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
             colors={[colors.primary]}
             tintColor={colors.primary}
           />
@@ -293,50 +298,36 @@ export default function SyllabusScreen() {
       >
         {/* Syllabus Cards */}
         {loadingSyllabus && apiSyllabus.length === 0 ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color={colors.primary} />
-            <Text style={[styles.loadingText, { color: colors.textSecondary }]}>
-              Loading syllabus...
-            </Text>
-          </View>
+          <LoadingState message="Loading syllabus..." />
+        ) : syllabusError && apiSyllabus.length === 0 ? (
+          <ErrorState
+            title="Failed to Load Syllabus"
+            message={syllabusError}
+            onRetry={() => fetchSyllabus()}
+          />
         ) : filteredSyllabus.length === 0 ? (
-          <View
-            style={[
-              styles.emptyContainer,
-              { backgroundColor: colors.cardBg, borderColor: colors.border },
-            ]}
-          >
-            <Ionicons name="book-outline" size={48} color={colors.textMuted} />
-            <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
-              No Syllabus Found
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-              No syllabus records are available for the selected filters.
-            </Text>
-            {hasActiveFilters && (
-              <TouchableOpacity
-                style={[styles.resetBtn, { backgroundColor: colors.primary }]}
-                onPress={clearFilters}
-              >
-                <Text style={styles.resetBtnText}>Clear</Text>
-              </TouchableOpacity>
-            )}
-          </View>
+          <EmptyState
+            icon="book-outline"
+            title="No Syllabus Found"
+            subtitle="No syllabus records are available for the selected filters."
+            actionLabel={hasActiveFilters ? "Clear" : undefined}
+            onAction={hasActiveFilters ? clearFilters : undefined}
+          />
         ) : (
           filteredSyllabus.map((item, idx) => {
             const statusMeta = getStatusMeta(item.status);
             const lessonText = item.lession || item.lesson || "-";
-            const academicYear =
-              item.academic_year_name || item.academic_year_code || "-";
+            const academicYear = item.academic_year_name || item.academic_year_code || "-";
+            const classLabel = getItemClassName(item);
 
             return (
               <TouchableOpacity
-                key={item.id || idx}
+                key={item.id ?? idx}
                 style={[
                   styles.card,
                   { backgroundColor: colors.cardBg, borderColor: colors.border },
                 ]}
-                onPress={() => setSelectedItem(item)}
+                onPress={() => handleOpenItem(item)}
                 activeOpacity={0.8}
               >
                 {/* Top Row: Subject Badge & Status */}
@@ -373,7 +364,7 @@ export default function SyllabusScreen() {
                     <View style={styles.metaItem}>
                       <Ionicons name="school-outline" size={13} color={colors.textMuted} />
                       <Text style={[styles.metaText, { color: colors.textMuted }]}>
-                        {item.class_name || studentClassName}
+                        {classLabel}
                       </Text>
                     </View>
                     <Text style={[styles.metaDot, { color: colors.textMuted }]}>•</Text>
@@ -399,44 +390,39 @@ export default function SyllabusScreen() {
         )}
       </ScrollView>
 
-      {/* View Lesson Modal */}
-      {selectedItem && (
-        <Modal
-          visible={!!selectedItem}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setSelectedItem(null)}
-        >
-          <View style={styles.modalOverlay}>
-            <View
-              style={[
-                styles.modalCard,
-                { backgroundColor: colors.surface, borderColor: colors.border },
-              ]}
-            >
-              <View style={styles.modalHeader}>
+      {/* View Lesson Bottom Sheet */}
+      <AppBottomSheet
+        visible={Boolean(selectedItem)}
+        onClose={handleDismissSheet}
+        header={
+          activeSheetItem ? (
+            <>
+              <View style={styles.sheetHeader}>
                 <View style={{ flex: 1, paddingRight: 12 }}>
-                  <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
-                    {selectedItem.subject_name || "Syllabus Details"}
+                  <Text style={[styles.sheetTitle, { color: colors.textPrimary }]} numberOfLines={2}>
+                    {activeSheetItem.subject_name || "Syllabus Details"}
                   </Text>
-                  <Text style={[styles.modalSubtitle, { color: colors.textMuted }]}>
-                    Class: {selectedItem.class_name || studentClassName}
-                    {selectedItem.academic_year_name || selectedItem.academic_year_code
-                      ? ` • ${selectedItem.academic_year_name || selectedItem.academic_year_code}`
+                  <Text style={[styles.sheetSubtitle, { color: colors.textMuted }]}>
+                    Class: {getItemClassName(activeSheetItem)}
+                    {activeSheetItem.academic_year_name || activeSheetItem.academic_year_code
+                      ? ` • ${activeSheetItem.academic_year_name || activeSheetItem.academic_year_code}`
                       : ""}
                   </Text>
                 </View>
-                <TouchableOpacity onPress={() => setSelectedItem(null)}>
+                <TouchableOpacity
+                  onPress={handleDismissSheet}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
                   <Ionicons name="close-circle-outline" size={26} color={colors.textMuted} />
                 </TouchableOpacity>
               </View>
 
-              <View style={styles.modalStatusRow}>
-                <Text style={[styles.modalSectionLabel, { color: colors.textSecondary }]}>
+              <View style={styles.sheetStatusRow}>
+                <Text style={[styles.sheetSectionLabel, { color: colors.textSecondary }]}>
                   Lesson / Topics
                 </Text>
                 {(() => {
-                  const st = getStatusMeta(selectedItem.status);
+                  const st = getStatusMeta(activeSheetItem.status);
                   return (
                     <View style={[styles.statusBadge, { backgroundColor: st.bg }]}>
                       <Ionicons name={st.icon} size={13} color={st.color} />
@@ -445,29 +431,35 @@ export default function SyllabusScreen() {
                   );
                 })()}
               </View>
-
-              <ScrollView
-                style={[
-                  styles.modalTopicBox,
-                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                ]}
-                contentContainerStyle={{ padding: 14 }}
-              >
-                <Text style={[styles.modalTopicText, { color: colors.textPrimary }]}>
-                  {selectedItem.lession || selectedItem.lesson || "No lesson details provided."}
-                </Text>
-              </ScrollView>
-
-              <TouchableOpacity
-                style={[styles.closeModalBtn, { backgroundColor: colors.primary }]}
-                onPress={() => setSelectedItem(null)}
-              >
-                <Text style={styles.closeModalBtnText}>Close</Text>
-              </TouchableOpacity>
+            </>
+          ) : null
+        }
+      >
+        {activeSheetItem && (
+          <>
+            <View
+              style={[
+                styles.sheetTopicBox,
+                { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+              ]}
+            >
+              <Text style={[styles.sheetTopicText, { color: colors.textPrimary }]}>
+                {activeSheetItem.lession ||
+                  activeSheetItem.lesson ||
+                  "No lesson details provided."}
+              </Text>
             </View>
-          </View>
-        </Modal>
-      )}
+
+            <TouchableOpacity
+              style={[styles.closeSheetBtn, { backgroundColor: colors.primary }]}
+              onPress={handleDismissSheet}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.closeSheetBtnText}>Close</Text>
+            </TouchableOpacity>
+          </>
+        )}
+      </AppBottomSheet>
     </SafeAreaView>
   );
 }
@@ -475,89 +467,6 @@ export default function SyllabusScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-  },
-  headerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-  },
-  backButton: {
-    marginRight: 12,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: "700",
-  },
-  headerSubtitle: {
-    fontSize: 12,
-    marginTop: 1,
-  },
-  searchSection: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 6,
-  },
-  searchInputWrapper: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    height: 42,
-    gap: 8,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 13.5,
-    paddingVertical: 0,
-  },
-  subjectFilterWrapper: {
-    paddingTop: 4,
-  },
-  statusFilterRow: {
-    paddingTop: 6,
-    paddingBottom: 4,
-  },
-  filterScrollContent: {
-    paddingHorizontal: 16,
-    gap: 8,
-    alignItems: "center",
-  },
-  filterChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 20,
-    borderWidth: 1,
-  },
-  filterChipText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  statusChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: 16,
-    borderWidth: 1,
-  },
-  statusChipText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  clearFilterBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 16,
-    borderWidth: 1,
-    gap: 3,
-  },
-  clearFilterText: {
-    color: "#EF4444",
-    fontSize: 11.5,
-    fontWeight: "600",
   },
   scrollContent: {
     padding: 16,
@@ -652,96 +561,45 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
   },
-  loadingBox: {
-    paddingVertical: 48,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  loadingText: {
-    marginTop: 10,
-    fontSize: 13,
-  },
-  emptyContainer: {
-    padding: 32,
-    borderRadius: 16,
-    borderWidth: 1,
-    alignItems: "center",
-    marginTop: 24,
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginTop: 12,
-  },
-  emptySubtitle: {
-    fontSize: 13,
-    textAlign: "center",
-    marginTop: 4,
-    lineHeight: 18,
-  },
-  resetBtn: {
-    marginTop: 14,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 20,
-  },
-  resetBtnText: {
-    color: "#FFFFFF",
-    fontSize: 12.5,
-    fontWeight: "700",
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.6)",
-    justifyContent: "center",
-    padding: 20,
-  },
-  modalCard: {
-    borderRadius: 20,
-    borderWidth: 1,
-    padding: 20,
-    maxHeight: "80%",
-  },
-  modalHeader: {
+  sheetHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "flex-start",
-    marginBottom: 14,
+    marginBottom: 12,
   },
-  modalTitle: {
+  sheetTitle: {
     fontSize: 18,
     fontWeight: "700",
   },
-  modalSubtitle: {
+  sheetSubtitle: {
     fontSize: 12,
     marginTop: 3,
   },
-  modalStatusRow: {
+  sheetStatusRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: 10,
   },
-  modalSectionLabel: {
+  sheetSectionLabel: {
     fontSize: 12.5,
     fontWeight: "700",
   },
-  modalTopicBox: {
+  sheetTopicBox: {
     borderRadius: 12,
     borderWidth: 1,
-    maxHeight: 340,
+    padding: 14,
     marginBottom: 16,
   },
-  modalTopicText: {
+  sheetTopicText: {
     fontSize: 14,
     lineHeight: 22,
   },
-  closeModalBtn: {
+  closeSheetBtn: {
     borderRadius: 12,
-    paddingVertical: 12,
+    paddingVertical: 13,
     alignItems: "center",
   },
-  closeModalBtnText: {
+  closeSheetBtnText: {
     color: "#FFFFFF",
     fontSize: 14,
     fontWeight: "700",

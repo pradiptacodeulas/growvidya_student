@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   StyleSheet,
   Text,
@@ -41,6 +41,10 @@ export const Avatar: React.FC<AvatarProps> = ({
   const initials = getNameInitials(name);
   const avatarUri = isValid ? getAvatarUrl(picture, gender) : null;
 
+  useEffect(() => {
+    setImageError(false);
+  }, [picture, avatarUri]);
+
   const resolvedBorderRadius = size / 2;
   const containerStyle: StyleProp<ViewStyle> = [
     styles.container,
@@ -61,9 +65,9 @@ export const Avatar: React.FC<AvatarProps> = ({
         <Image
           source={{ uri: avatarUri }}
           style={{
-            width: size,
-            height: size,
-            borderRadius: resolvedBorderRadius,
+            width: "100%",
+            height: "100%",
+            backgroundColor: colors.surfaceSubtle,
           }}
           onError={() => setImageError(true)}
           resizeMode="cover"

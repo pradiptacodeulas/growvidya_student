@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   StyleSheet,
   Text,
@@ -6,17 +6,17 @@ import {
   TextInput,
   TouchableOpacity,
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
   ScrollView,
-  Alert,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import Toast from "react-native-toast-message";
 import { useTheme } from "../context/ThemeContext";
 import { authService } from "../services/authService";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
+import { ScreenHeader } from "../components/common/ScreenHeader";
+import { KeyboardSpacer } from "../components/common/KeyboardSpacer";
+import { OtpInput } from "../components/auth/OtpInput";
 
 export default function ChangePasswordScreen() {
   const { colors, isDark } = useTheme();
@@ -34,30 +34,78 @@ export default function ChangePasswordScreen() {
   const [maskedEmail, setMaskedEmail] = useState("");
   const [resendCooldown, setResendCooldown] = useState(0);
   const otpInputRef = useRef<TextInput>(null);
+  const newPasswordRef = useRef<TextInput>(null);
+  const confirmPasswordRef = useRef<TextInput>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const requestGenRef = useRef(0);
 
   const [loading, setLoading] = useState(false);
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [emailMissingWarning, setEmailMissingWarning] = useState("");
 
-  useEffect(() => {
-    let timer: any;
-    if (resendCooldown > 0) {
-      timer = setTimeout(() => setResendCooldown((prev) => prev - 1), 1000);
+  const clearFocusTimer = useCallback(() => {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
     }
+  }, []);
+
+  const resetForm = useCallback(() => {
+    requestGenRef.current += 1;
+    clearFocusTimer();
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setShowCurrentPass(false);
+    setShowNewPass(false);
+    setShowConfirmPass(false);
+    setOtpStep(false);
+    setOtpCode("");
+    setMaskedEmail("");
+    setResendCooldown(0);
+    setLoading(false);
+    setResendingOtp(false);
+    setErrorMsg("");
+    setEmailMissingWarning("");
+  }, [clearFocusTimer]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      requestGenRef.current += 1;
+      clearFocusTimer();
+    };
+  }, [clearFocusTimer]);
+
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        resetForm();
+      };
+    }, [resetForm])
+  );
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setTimeout(() => setResendCooldown((prev) => prev - 1), 1000);
     return () => clearTimeout(timer);
   }, [resendCooldown]);
 
-  const handleRequestOtp = async () => {
+  const handleRequestOtp = async (isResend = false) => {
+    if (loading || resendingOtp) return;
     setErrorMsg("");
     setEmailMissingWarning("");
 
-    if (!currentPassword.trim()) {
+    if (!currentPassword) {
       const msg = "Please enter your current password.";
       setErrorMsg(msg);
       Toast.show({ type: "error", text1: "Validation Error", text2: msg });
       return;
     }
-    if (!newPassword.trim()) {
+    if (!newPassword) {
       const msg = "Please enter a new password.";
       setErrorMsg(msg);
       Toast.show({ type: "error", text1: "Validation Error", text2: msg });
@@ -76,41 +124,64 @@ export default function ChangePasswordScreen() {
       return;
     }
 
-    setLoading(true);
+    const reqGen = ++requestGenRef.current;
+    if (isResend) {
+      setResendingOtp(true);
+    } else {
+      setLoading(true);
+    }
     try {
       const resData = await authService.requestChangePasswordOtp(
-        currentPassword.trim(),
-        newPassword.trim()
+        currentPassword,
+        newPassword
       );
+      if (!isMountedRef.current || reqGen !== requestGenRef.current) return;
+
       const masked = resData?.maskedEmail || "your registered email";
       setMaskedEmail(masked);
-      setOtpCode("");
-      setOtpStep(true);
+      if (!isResend) {
+        setOtpCode("");
+        setOtpStep(true);
+      }
       setResendCooldown(30);
 
       Toast.show({
         type: "success",
-        text1: "OTP Sent",
+        text1: isResend ? "OTP Resent" : "OTP Sent",
         text2: `A 6-digit verification code has been sent to ${masked}.`,
       });
 
-      setTimeout(() => {
-        otpInputRef.current?.focus();
-      }, 250);
+      if (!isResend) {
+        clearFocusTimer();
+        focusTimerRef.current = setTimeout(() => {
+          focusTimerRef.current = null;
+          if (isMountedRef.current) {
+            otpInputRef.current?.focus();
+          }
+        }, 250);
+      }
     } catch (err: any) {
-      const msg = err.message || "Failed to send verification OTP.";
-      if (err.emailMissing) {
+      if (!isMountedRef.current || reqGen !== requestGenRef.current) return;
+      const msg = err?.message || "Failed to send verification OTP.";
+      if (err?.emailMissing) {
         setEmailMissingWarning(msg);
       } else {
         setErrorMsg(msg);
       }
       Toast.show({ type: "error", text1: "Request Failed", text2: msg });
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && reqGen === requestGenRef.current) {
+        if (isResend) {
+          setResendingOtp(false);
+        } else {
+          setLoading(false);
+        }
+      }
     }
   };
 
   const handleConfirmChangePassword = async () => {
+    if (loading) return;
     setErrorMsg("");
     const cleanOtp = otpCode.trim();
     if (cleanOtp.length !== 6) {
@@ -120,13 +191,17 @@ export default function ChangePasswordScreen() {
       return;
     }
 
+    const reqGen = ++requestGenRef.current;
     setLoading(true);
     try {
       await authService.changePassword(
-        currentPassword.trim(),
-        newPassword.trim(),
+        currentPassword,
+        newPassword,
         cleanOtp
       );
+      if (!isMountedRef.current || reqGen !== requestGenRef.current) return;
+
+      resetForm();
 
       Toast.show({
         type: "success",
@@ -134,45 +209,28 @@ export default function ChangePasswordScreen() {
         text2: "Your password has been changed successfully.",
       });
 
-      Alert.alert(
-        "Password Updated",
-        "Your password has been changed successfully.",
-        [
-          {
-            text: "OK",
-            onPress: () => router.back(),
-          },
-        ]
-      );
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace("/(tabs)");
+      }
     } catch (err: any) {
-      const msg = err.message || "Failed to change password.";
+      if (!isMountedRef.current || reqGen !== requestGenRef.current) return;
+      const msg = err?.message || "Failed to change password.";
       setErrorMsg(msg);
       Toast.show({ type: "error", text1: "Update Failed", text2: msg });
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && reqGen === requestGenRef.current) {
+        setLoading(false);
+      }
     }
   };
 
-  const digits = otpCode.split("");
-
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["top", "left", "right"]}>
-      {/* Header */}
-      <View style={[styles.headerBar, { backgroundColor: colors.headerBg, borderBottomColor: colors.border }]}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => router.back()}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <Ionicons name="chevron-back" size={26} color={colors.textPrimary} />
-        </TouchableOpacity>
-        <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Change Password</Text>
-      </View>
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["left", "right"]}>
+      <ScreenHeader title="Change Password" />
 
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={{ flex: 1 }}
-      >
+      <View style={{ flex: 1 }}>
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
@@ -190,7 +248,7 @@ export default function ChangePasswordScreen() {
               ]}
             >
               <Ionicons name="warning-outline" size={20} color="#D97706" />
-              <Text style={[styles.warningText, { color: isDark ? "#FCD34D" : "#991B1B" }]}>
+              <Text style={[styles.warningText, { color: isDark ? "#FDE68A" : "#92400E" }]}>
                 {emailMissingWarning}
               </Text>
             </View>
@@ -222,6 +280,9 @@ export default function ChangePasswordScreen() {
                     onChangeText={setCurrentPassword}
                     autoCapitalize="none"
                     autoCorrect={false}
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    onSubmitEditing={() => newPasswordRef.current?.focus()}
                   />
                   <TouchableOpacity
                     onPress={() => setShowCurrentPass(!showCurrentPass)}
@@ -235,7 +296,7 @@ export default function ChangePasswordScreen() {
                   </TouchableOpacity>
                 </View>
                 <Text style={[styles.helperText, { color: colors.textMuted }]}>
-                  Default password is your Date of Birth (DD-MM-YYYY)
+                  If you haven&apos;t set a custom password yet, use your Date of Birth (DD-MM-YYYY).
                 </Text>
               </View>
 
@@ -250,6 +311,7 @@ export default function ChangePasswordScreen() {
                 <View style={[styles.inputWrapper, { backgroundColor: colors.surfaceSubtle, borderColor: colors.border }]}>
                   <Ionicons name="key-outline" size={20} color={colors.textMuted} style={styles.inputIcon} />
                   <TextInput
+                    ref={newPasswordRef}
                     style={[styles.textInput, { color: colors.textPrimary }]}
                     placeholder="Enter new password"
                     placeholderTextColor={colors.textMuted}
@@ -258,6 +320,9 @@ export default function ChangePasswordScreen() {
                     onChangeText={setNewPassword}
                     autoCapitalize="none"
                     autoCorrect={false}
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    onSubmitEditing={() => confirmPasswordRef.current?.focus()}
                   />
                   <TouchableOpacity
                     onPress={() => setShowNewPass(!showNewPass)}
@@ -278,6 +343,7 @@ export default function ChangePasswordScreen() {
                 <View style={[styles.inputWrapper, { backgroundColor: colors.surfaceSubtle, borderColor: colors.border }]}>
                   <Ionicons name="checkmark-done-outline" size={20} color={colors.textMuted} style={styles.inputIcon} />
                   <TextInput
+                    ref={confirmPasswordRef}
                     style={[styles.textInput, { color: colors.textPrimary }]}
                     placeholder="Re-enter new password"
                     placeholderTextColor={colors.textMuted}
@@ -286,6 +352,10 @@ export default function ChangePasswordScreen() {
                     onChangeText={setConfirmPassword}
                     autoCapitalize="none"
                     autoCorrect={false}
+                    returnKeyType="done"
+                    onSubmitEditing={() => {
+                      if (!loading) handleRequestOtp(false);
+                    }}
                   />
                   <TouchableOpacity
                     onPress={() => setShowConfirmPass(!showConfirmPass)}
@@ -303,7 +373,7 @@ export default function ChangePasswordScreen() {
               {/* Submit Button */}
               <TouchableOpacity
                 style={[styles.submitButton, { backgroundColor: colors.primary, opacity: loading ? 0.7 : 1 }]}
-                onPress={handleRequestOtp}
+                onPress={() => handleRequestOtp(false)}
                 disabled={loading}
                 activeOpacity={0.8}
               >
@@ -327,53 +397,19 @@ export default function ChangePasswordScreen() {
                 <Text style={{ fontWeight: "700", color: colors.textPrimary }}>{maskedEmail}</Text>.
               </Text>
 
-              <TouchableOpacity
-                style={styles.otpContainer}
-                activeOpacity={1}
-                onPress={() => otpInputRef.current?.focus()}
-              >
-                {[0, 1, 2, 3, 4, 5].map((index) => {
-                  const digit = digits[index] || "";
-                  const isCurrent =
-                    otpCode.length === index || (otpCode.length === 6 && index === 5);
-                  return (
-                    <View
-                      key={index}
-                      style={[
-                        styles.digitBox,
-                        {
-                          backgroundColor: colors.inputBg,
-                          borderColor: isCurrent || digit ? colors.primary : colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.digitText,
-                          { color: digit ? colors.textPrimary : colors.textMuted },
-                        ]}
-                      >
-                        {digit || "•"}
-                      </Text>
-                    </View>
-                  );
-                })}
-                <TextInput
-                  ref={otpInputRef}
-                  style={styles.hiddenOtpInput}
-                  value={otpCode}
-                  onChangeText={(text) =>
-                    setOtpCode(text.replace(/[^0-9]/g, "").slice(0, 6))
-                  }
-                  keyboardType="number-pad"
-                  maxLength={6}
-                  autoFocus
-                />
-              </TouchableOpacity>
+              <OtpInput
+                value={otpCode}
+                onChange={setOtpCode}
+                inputRef={otpInputRef}
+                autoFocus
+              />
 
               <View style={styles.otpActionsRow}>
                 <TouchableOpacity
                   onPress={() => {
+                    requestGenRef.current += 1;
+                    clearFocusTimer();
+                    setResendingOtp(false);
                     setOtpStep(false);
                     setOtpCode("");
                     setErrorMsg("");
@@ -386,19 +422,23 @@ export default function ChangePasswordScreen() {
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={handleRequestOtp}
-                  disabled={resendCooldown > 0 || loading}
+                  onPress={() => handleRequestOtp(true)}
+                  disabled={resendCooldown > 0 || resendingOtp || loading}
                 >
                   <Text
                     style={[
                       styles.linkText,
                       {
-                        color: resendCooldown > 0 ? colors.textMuted : colors.primary,
+                        color: resendCooldown > 0 || resendingOtp ? colors.textMuted : colors.primary,
                         fontWeight: "700",
                       },
                     ]}
                   >
-                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend OTP"}
+                    {resendingOtp
+                      ? "Resending..."
+                      : resendCooldown > 0
+                      ? `Resend in ${resendCooldown}s`
+                      : "Resend OTP"}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -427,7 +467,8 @@ export default function ChangePasswordScreen() {
             </View>
           )}
         </ScrollView>
-      </KeyboardAvoidingView>
+        <KeyboardSpacer />
+      </View>
     </SafeAreaView>
   );
 }
@@ -435,20 +476,6 @@ export default function ChangePasswordScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-  },
-  headerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-  },
-  backButton: {
-    marginRight: 12,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: "700",
   },
   scrollContent: {
     padding: 20,
@@ -483,10 +510,6 @@ const styles = StyleSheet.create({
   },
   formContainer: {
     gap: 18,
-  },
-  requirementNote: {
-    fontSize: 13,
-    lineHeight: 19,
   },
   inputGroup: {
     gap: 8,
@@ -540,31 +563,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     textAlign: "center",
-  },
-  otpContainer: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginVertical: 8,
-    position: "relative",
-  },
-  digitBox: {
-    flex: 1,
-    height: 52,
-    marginHorizontal: 4,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  digitText: {
-    fontSize: 20,
-    fontWeight: "700",
-  },
-  hiddenOtpInput: {
-    position: "absolute",
-    width: "100%",
-    height: "100%",
-    opacity: 0,
   },
   otpActionsRow: {
     flexDirection: "row",

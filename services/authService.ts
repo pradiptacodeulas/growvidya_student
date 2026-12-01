@@ -36,6 +36,14 @@ export interface StudentUserData {
   religion_name?: string;
   category?: number | string;
   category_name?: string;
+  mother_tongue?: number | string;
+  mother_tongue_name?: string;
+  language_known?: string;
+  academic_year_name?: string;
+  academic_year_range?: string;
+  father_name?: string;
+  mother_name?: string;
+  guardian_name?: string;
   primary_contact_number?: string;
   email_address?: string;
   picture?: string | null;
@@ -71,8 +79,6 @@ export const authService = {
     const res = await apiFetch("/student/auth/login", {
       method: "POST",
       body: JSON.stringify({
-        admission_number: ident,
-        email: ident,
         identifier: ident,
         password: payload.password,
       }),
@@ -106,7 +112,9 @@ export const authService = {
 
     if (!res.success) {
       const err: any = new Error(res.message || "Failed to request OTP.");
-      err.emailMissing = Boolean(res.data?.errors?.emailMissing || res.data?.emailMissing);
+      err.emailMissing = Boolean(
+        res.errors?.emailMissing || res.data?.errors?.emailMissing || res.data?.emailMissing
+      );
       throw err;
     }
 
@@ -122,7 +130,6 @@ export const authService = {
       body: JSON.stringify({
         identifier: identifier.trim(),
         passcode: passcode.trim(),
-        otp: passcode.trim(),
       }),
     });
 
@@ -154,7 +161,9 @@ export const authService = {
 
     if (!res.success) {
       const err: any = new Error(res.message || "Failed to send password reset OTP.");
-      err.emailMissing = Boolean(res.data?.errors?.emailMissing || res.data?.emailMissing);
+      err.emailMissing = Boolean(
+        res.errors?.emailMissing || res.data?.errors?.emailMissing || res.data?.emailMissing
+      );
       throw err;
     }
 
@@ -217,15 +226,14 @@ export const authService = {
       body: JSON.stringify({
         oldPassword,
         newPassword,
-        currentPassword: oldPassword,
-        cur_pass: oldPassword,
-        new_pass: newPassword,
       }),
     });
 
     if (!res.success) {
       const err: any = new Error(res.message || "Failed to send verification OTP.");
-      err.emailMissing = Boolean(res.data?.errors?.emailMissing || res.data?.emailMissing);
+      err.emailMissing = Boolean(
+        res.errors?.emailMissing || res.data?.errors?.emailMissing || res.data?.emailMissing
+      );
       throw err;
     }
 
@@ -245,9 +253,6 @@ export const authService = {
       body: JSON.stringify({
         oldPassword,
         newPassword,
-        currentPassword: oldPassword,
-        cur_pass: oldPassword,
-        new_pass: newPassword,
         otp: otp.trim(),
       }),
     });

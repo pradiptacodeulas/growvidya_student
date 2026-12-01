@@ -3,41 +3,67 @@ import {
   StyleSheet,
   Text,
   View,
-  TextInput,
   TouchableOpacity,
   FlatList,
-  KeyboardAvoidingView,
+  Keyboard,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
   Platform,
   ActivityIndicator,
-  Image,
-  StatusBar,
-  Alert,
-  Keyboard,
-  Modal,
+  AppState,
 } from "react-native";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import * as WebBrowser from "expo-web-browser";
-import * as FileSystem from "expo-file-system/legacy";
-import * as IntentLauncher from "expo-intent-launcher";
-import * as Sharing from "expo-sharing";
 import Toast from "react-native-toast-message";
+import type { Socket } from "socket.io-client";
 import { useTheme } from "../../context/ThemeContext";
 import { useAuth } from "../../context/AuthContext";
 import { useApp } from "../../context/AppContext";
 import { messageService, ChatMessage } from "../../services/messageService";
 import { getFileUrl } from "../../services/apiClient";
 import { Avatar } from "../../components/Avatar";
+import { appDialog } from "../../components/common/AppDialog";
+import { KeyboardSpacer } from "../../components/common/KeyboardSpacer";
+import { ErrorState } from "../../components/common/StateView";
+import { ChatMessageBubble } from "../../components/chat/ChatMessageBubble";
+import { ChatAttachmentSheet } from "../../components/chat/ChatAttachmentSheet";
+import { ChatComposer, SelectedAttachment } from "../../components/chat/ChatComposer";
 import {
   connectSocket,
+  getSocket,
+  subscribeSocketChange,
   emitSendMessage,
   emitTyping,
   emitStopTyping,
   emitMarkRead,
 } from "../../services/socket.service";
+import {
+  extractSafeFilename,
+  getLocalFileSize,
+  getVerifiedDownloadedMap,
+  inferMimeType,
+  openDocumentInSystemViewer,
+  saveRemoteFileToDevice,
+  stripUrlQuery,
+} from "../../utils/fileUtils";
+
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB
+
+const getMyStudentId = (u: any): number =>
+  Number(u?.id || u?.studentId || u?.student_id || u?.userId || 0);
+
+const normalizeFileBasename = (file?: string | null): string => {
+  if (!file) return "";
+  return extractSafeFilename(stripUrlQuery(file), "").toLowerCase();
+};
+
+const waitForSheetDismissOnIOS = (): Promise<void> =>
+  Platform.OS === "ios"
+    ? new Promise((resolve) => setTimeout(resolve, 300))
+    : Promise.resolve();
 
 export default function ChatScreen() {
   const { colors, isDark } = useTheme();
@@ -57,355 +83,873 @@ export default function ChatScreen() {
   }>();
 
   const contactId = Number(params.id);
+  const isValidContact = Number.isFinite(contactId) && contactId > 0;
   const contactRole = (params.role || "teacher").toLowerCase();
-  const contactName = params.name || "Teacher";
+  const isAdminContact =
+    contactRole === "admin" || contactRole === "superadmin" || contactRole === "principal";
+  const contactRoleLabel = isAdminContact ? "Admin" : "Teacher";
+  const rawParamName = (params.name || "").trim();
+  const contactName =
+    rawParamName && rawParamName.toLowerCase() !== "chat" ? rawParamName : contactRoleLabel;
   const contactPicture = params.picture || "";
   const contactCode = params.code || "";
-  const contactClass = params.className
+  const contactSubtitleDefault = isAdminContact
+    ? "School Admin"
+    : params.className
     ? `Class ${params.className}${params.sectionName ? ` - ${params.sectionName}` : ""}`
-    : "Faculty";
-
-  interface SelectedAttachment {
-    uri: string;
-    name: string;
-    type: string;
-    size?: number;
-  }
+    : "Teacher";
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState("");
   const [selectedAttachment, setSelectedAttachment] = useState<SelectedAttachment | null>(null);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
   const [downloadedFiles, setDownloadedFiles] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [isOnline, setIsOnline] = useState(false);
   const [isContactTyping, setIsContactTyping] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [newMessagesBelow, setNewMessagesBelow] = useState(0);
 
+  const isMountedRef = useRef(true);
+  const isFocusedRef = useRef(false);
+  const isActiveScreenRef = useRef(false);
+  const hasLoadedConversationRef = useRef(false);
   const flatListRef = useRef<FlatList>(null);
-  const typingTimerRef = useRef<any>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const verifiedUrlsRef = useRef<Set<string>>(new Set());
+  const downloadingUrlRef = useRef<string | null>(null);
+  const isScrolledUpRef = useRef(false);
+  const lastReceivedMsgIdRef = useRef<string | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const contactTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const conversationGenRef = useRef<number>(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const loadedServerCountRef = useRef<number>(0);
+
+  const bottomInset = Math.max(insets.bottom, 10);
 
   useEffect(() => {
-    const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
-    const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
-
-    const showSub = Keyboard.addListener(showEvent, () => {
-      setIsKeyboardVisible(true);
-      setTimeout(() => {
-        flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
-      }, 100);
-    });
-
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setIsKeyboardVisible(false);
-    });
-
-    // Also listen to keyboardDidHide on Android to guarantee hide state reset
-    const didHideSub =
-      Platform.OS === "android"
-        ? Keyboard.addListener("keyboardDidHide", () => {
-            setIsKeyboardVisible(false);
-          })
-        : null;
-
+    isMountedRef.current = true;
     return () => {
-      showSub.remove();
-      hideSub.remove();
-      didHideSub?.remove();
+      isMountedRef.current = false;
     };
   }, []);
 
-  const fetchConversation = useCallback(
-    async (silent = false) => {
-      if (!contactId || !contactRole) return;
-      if (!silent) setLoading(true);
+  // Keep refs synchronized with messages state (avoids ref mutations inside state updaters)
+  useEffect(() => {
+    messagesRef.current = messages;
+    loadedServerCountRef.current = messages.filter(
+      (m) => !m.sending && !String(m.id).startsWith("temp_")
+    ).length;
+  }, [messages]);
 
-      try {
-        const res = await messageService.getConversation(contactRole, contactId, 50, 0);
-        if (res.success) {
-          // Inverted FlatList renders newest messages at index 0
-          setMessages([...res.messages].reverse());
-          setHasMore(!!res.hasMore);
-          if (res.contact) {
-            setIsOnline(!!res.contact.is_online);
-          }
+  const isMessageOutgoing = useCallback(
+    (item: ChatMessage) => {
+      const senderId = Number(item.sender);
+      const senderRole = String(item.sender_role || "").toLowerCase();
+      const receiverId = Number(item.reciver);
+      const receiverRole = String(item.receiver_role || "").toLowerCase();
 
-          // Mark messages as read
-          messageService.markAsRead(contactId, contactRole);
-          emitMarkRead(contactId, contactRole);
-          fetchUnreadCount();
-        }
-      } catch (err) {
-        console.warn("Failed to fetch conversation:", err);
-      } finally {
-        if (!silent) setLoading(false);
+      if (contactId && senderId === contactId && (!contactRole || senderRole === contactRole)) {
+        return false;
       }
+      if (contactId && receiverId === contactId && (!contactRole || receiverRole === contactRole)) {
+        return true;
+      }
+
+      const myId = getMyStudentId(user);
+      if (myId > 0) {
+        if (senderId === myId && (!senderRole || senderRole === "student")) return true;
+        if (receiverId === myId && (!receiverRole || receiverRole === "student")) return false;
+      }
+
+      if (senderRole === "student" && contactRole !== "student") return true;
+      if (receiverRole === "student" && contactRole !== "student") return false;
+      if (contactId && senderId === contactId) return false;
+      if (contactId && receiverId === contactId) return true;
+
+      return false;
     },
-    [contactId, contactRole, fetchUnreadCount]
+    [contactId, contactRole, user]
   );
 
+  const isMessageOutgoingRef = useRef(isMessageOutgoing);
+  useEffect(() => {
+    isMessageOutgoingRef.current = isMessageOutgoing;
+  }, [isMessageOutgoing]);
+
+  const markReadAndRefreshUnread = useCallback(async () => {
+    if (!isValidContact || !contactRole) return;
+    const sock = getSocket();
+    if (sock?.connected) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const fallbackTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }, 3000);
+        emitMarkRead(contactId, contactRole, () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(fallbackTimer);
+            resolve();
+          }
+        });
+      });
+    } else {
+      await messageService.markAsRead(contactId, contactRole);
+    }
+
+    if (isMountedRef.current) {
+      fetchUnreadCount();
+    }
+  }, [isValidContact, contactId, contactRole, fetchUnreadCount]);
+
+  const fetchConversation = useCallback(
+    async (silent = false) => {
+      if (!isValidContact || !contactRole) {
+        setLoading(false);
+        setFetchError("Invalid conversation.");
+        return;
+      }
+
+      const gen = conversationGenRef.current;
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+
+      if (!silent) {
+        setLoading(true);
+        setFetchError(null);
+      }
+
+      try {
+        const res = await messageService.getConversation(
+          contactRole,
+          contactId,
+          50,
+          0,
+          controller.signal
+        );
+        if (
+          !isMountedRef.current ||
+          res.aborted ||
+          controller.signal.aborted ||
+          gen !== conversationGenRef.current
+        ) {
+          return;
+        }
+
+        if (res.success) {
+          const reversed = [...res.messages].reverse();
+          setMessages(reversed);
+          hasLoadedConversationRef.current = true;
+          setHasMore(Boolean(res.hasMore));
+          setFetchError(null);
+          if (res.contact) {
+            setIsOnline(Boolean(res.contact.is_online));
+          }
+          fetchUnreadCount();
+        } else if (!silent) {
+          setFetchError(res.message || "Failed to load conversation.");
+        }
+      } catch (err: any) {
+        if (
+          !isMountedRef.current ||
+          err?.aborted ||
+          err?.name === "AbortError" ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        console.warn("Failed to fetch conversation:", err);
+        if (!silent && gen === conversationGenRef.current) {
+          setFetchError(err?.message || "Failed to load conversation.");
+        }
+      } finally {
+        if (
+          isMountedRef.current &&
+          !silent &&
+          !controller.signal.aborted &&
+          gen === conversationGenRef.current
+        ) {
+          setLoading(false);
+        }
+      }
+    },
+    [isValidContact, contactId, contactRole, fetchUnreadCount]
+  );
+
+  const verifyAttachments = useCallback(async (list: ChatMessage[], forceAll = false) => {
+    const attachmentItems = list
+      .filter((m) => Number(m.status) !== 0 && Boolean(m.file))
+      .map((m) => {
+        const fullUrl = getFileUrl(m.file);
+        return fullUrl
+          ? {
+              url: fullUrl,
+              filename: extractSafeFilename(m.file, "document"),
+              fileType: m.file_type || undefined,
+            }
+          : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (attachmentItems.length === 0) return;
+
+    const itemsToCheck = forceAll
+      ? attachmentItems
+      : attachmentItems.filter((item) => !verifiedUrlsRef.current.has(item.url));
+
+    if (itemsToCheck.length === 0) return;
+
+    const gen = conversationGenRef.current;
+    try {
+      const verified = await getVerifiedDownloadedMap(itemsToCheck);
+      if (!isMountedRef.current || gen !== conversationGenRef.current) return;
+
+      itemsToCheck.forEach((item) => verifiedUrlsRef.current.add(item.url));
+
+      if (forceAll) {
+        setDownloadedFiles(verified);
+      } else if (Object.keys(verified).length > 0) {
+        setDownloadedFiles((prev) => ({ ...prev, ...verified }));
+      }
+    } catch {
+      // ignore disk verification errors
+    }
+  }, []);
+
+  // Incrementally verify only newly arrived/loaded attachment URLs
+  useEffect(() => {
+    if (messages.length > 0) {
+      verifyAttachments(messages, false);
+    }
+  }, [messages, verifyAttachments]);
+
+  // Manage activeChatKey & focus-driven verification/reconciliation
+  useFocusEffect(
+    useCallback(() => {
+      isFocusedRef.current = true;
+      const isNowActive = isValidContact && AppState.currentState === "active";
+      isActiveScreenRef.current = isNowActive;
+      setActiveChatKey(isNowActive ? `${contactRole}_${contactId}` : null);
+
+      if (hasLoadedConversationRef.current) {
+        // Reconcile any messages received while viewing another screen (e.g. /image-viewer)
+        if (isNowActive) {
+          fetchConversation(true);
+        }
+        // Re-verify downloads once on screen focus (e.g. if deleted externally)
+        if (messagesRef.current.length > 0) {
+          verifyAttachments(messagesRef.current, true);
+        }
+      }
+
+      return () => {
+        isFocusedRef.current = false;
+        isActiveScreenRef.current = false;
+        setActiveChatKey(null);
+      };
+    }, [
+      isValidContact,
+      contactId,
+      contactRole,
+      setActiveChatKey,
+      fetchConversation,
+      verifyAttachments,
+    ])
+  );
+
+  // Pause activeChatKey & read receipts when app is backgrounded; reconcile on foreground
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      const wasActive = isActiveScreenRef.current;
+      const isNowActive =
+        isValidContact && isFocusedRef.current && nextState === "active";
+      isActiveScreenRef.current = isNowActive;
+      setActiveChatKey(isNowActive ? `${contactRole}_${contactId}` : null);
+
+      if (!wasActive && isNowActive && hasLoadedConversationRef.current) {
+        fetchConversation(true);
+      }
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, [isValidContact, contactId, contactRole, setActiveChatKey, fetchConversation]);
+
   const handleLoadMore = async () => {
-    if (loadingMore || !hasMore || loading) return;
+    if (!isValidContact || loadingMore || !hasMore || loading) return;
+
+    const gen = conversationGenRef.current;
+    if (loadMoreAbortRef.current) {
+      loadMoreAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+
     setLoadingMore(true);
 
     try {
-      const currentOffset = messages.length;
+      const currentOffset = loadedServerCountRef.current;
       const res = await messageService.getConversation(
         contactRole,
         contactId,
         50,
-        currentOffset
+        currentOffset,
+        controller.signal
       );
 
-      if (res.success && res.messages.length > 0) {
-        const olderReversed = [...res.messages].reverse();
-        setMessages((prev) => {
-          const existingIds = new Set(prev.map((m) => String(m.id)));
-          const uniqueOlder = olderReversed.filter((m) => !existingIds.has(String(m.id)));
-          return [...prev, ...uniqueOlder];
-        });
-        setHasMore(res.hasMore);
-      } else {
-        setHasMore(false);
+      if (
+        !isMountedRef.current ||
+        res.aborted ||
+        controller.signal.aborted ||
+        gen !== conversationGenRef.current
+      ) {
+        return;
       }
-    } catch (err) {
+
+      if (res.success) {
+        if (res.messages.length > 0) {
+          const olderReversed = [...res.messages].reverse();
+          setMessages((prev) => {
+            const existingIds = new Set(prev.map((m) => String(m.id)));
+            const uniqueOlder = olderReversed.filter((m) => !existingIds.has(String(m.id)));
+            return [...prev, ...uniqueOlder];
+          });
+          setHasMore(Boolean(res.hasMore));
+        } else {
+          setHasMore(false);
+        }
+      } else {
+        Toast.show({
+          type: "error",
+          text1: "Could not load older messages",
+          text2: res.message || "Please try again.",
+        });
+      }
+    } catch (err: any) {
+      if (
+        !isMountedRef.current ||
+        err?.aborted ||
+        err?.name === "AbortError" ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       console.warn("Failed to load older messages:", err);
+      if (gen === conversationGenRef.current) {
+        Toast.show({
+          type: "error",
+          text1: "Could not load older messages",
+          text2: "Please check your connection and try again.",
+        });
+      }
     } finally {
-      setLoadingMore(false);
+      if (
+        isMountedRef.current &&
+        !controller.signal.aborted &&
+        gen === conversationGenRef.current
+      ) {
+        setLoadingMore(false);
+      }
     }
   };
 
-  // Set active chat key to prevent unread badge from incrementing while in this chat
   useEffect(() => {
-    setActiveChatKey(`${contactRole}_${contactId}`);
+    conversationGenRef.current += 1;
+    hasLoadedConversationRef.current = false;
+    verifiedUrlsRef.current.clear();
+
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+    }
+    if (loadMoreAbortRef.current) {
+      loadMoreAbortRef.current.abort();
+      loadMoreAbortRef.current = null;
+    }
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (contactTypingTimerRef.current) {
+      clearTimeout(contactTypingTimerRef.current);
+      contactTypingTimerRef.current = null;
+    }
+
+    loadedServerCountRef.current = 0;
+    isScrolledUpRef.current = false;
+    lastReceivedMsgIdRef.current = null;
+    downloadingUrlRef.current = null;
+    setShowScrollToBottom(false);
+    setNewMessagesBelow(0);
+    setMessages([]);
+    setFetchError(null);
+    setIsOnline(false);
+    setIsContactTyping(false);
+    setHasMore(false);
+    setLoadingMore(false);
+    setSending(false);
+    setUploadingAttachment(false);
+    setDownloadingUrl(null);
+    setInputText("");
+    setSelectedAttachment(null);
+    setDownloadedFiles({});
+    setLoading(true);
+
+    fetchConversation(false);
+
     return () => {
-      setActiveChatKey(null);
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
+      if (loadMoreAbortRef.current) {
+        loadMoreAbortRef.current.abort();
+        loadMoreAbortRef.current = null;
+      }
+      if (typingTimerRef.current) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      if (contactTypingTimerRef.current) {
+        clearTimeout(contactTypingTimerRef.current);
+        contactTypingTimerRef.current = null;
+      }
+      if (isValidContact && contactRole) {
+        emitStopTyping(contactId, contactRole);
+      }
     };
-  }, [contactId, contactRole, setActiveChatKey]);
+  }, [isValidContact, contactId, contactRole, fetchConversation]);
 
-  // Initial fetch
   useEffect(() => {
-    fetchConversation();
-  }, [fetchConversation]);
+    if (!token || !isValidContact) return;
+    let isEffectActive = true;
+    let activeSocket: Socket | null = null;
+    let detachListeners: (() => void) | null = null;
 
-  // Setup real-time Socket.IO listeners
-  useEffect(() => {
-    if (!token) return;
-    let activeSocket: any = null;
-    let cleanup: (() => void) | null = null;
+    const handleReceive = (newMsg: any) => {
+      if (!newMsg || !isMountedRef.current) return;
+      const senderId = Number(newMsg.sender);
+      const senderRole = String(newMsg.sender_role || "").toLowerCase();
 
-    const setupChatSocket = async () => {
-      activeSocket = await connectSocket(token);
-      if (!activeSocket) return;
-
-      const handleReceive = (newMsg: any) => {
-        const senderId = Number(newMsg.sender);
-        const senderRole = (newMsg.sender_role || "").toLowerCase();
-
-        if (senderId === contactId && senderRole === contactRole) {
-          setMessages((prev) => {
-            if (prev.some((m) => String(m.id) === String(newMsg.id))) return prev;
-            return [newMsg, ...prev];
-          });
-
-          // Mark as read immediately
-          emitMarkRead(contactId, contactRole);
-          messageService.markAsRead(contactId, contactRole);
-          fetchUnreadCount();
+      if (senderId === contactId && senderRole === contactRole) {
+        if (contactTypingTimerRef.current) {
+          clearTimeout(contactTypingTimerRef.current);
+          contactTypingTimerRef.current = null;
         }
-      };
+        setIsContactTyping(false);
 
-      const handleUserTyping = (data: any) => {
-        const sid = Number(data?.senderId);
-        const srole = (data?.senderRole || "").toLowerCase();
-        if (sid === contactId && srole === contactRole) {
-          setIsContactTyping(true);
+        setMessages((prev) => {
+          if (prev.some((m) => String(m.id) === String(newMsg.id))) return prev;
+          return [newMsg, ...prev];
+        });
+
+        if (isScrolledUpRef.current && String(newMsg.id) !== lastReceivedMsgIdRef.current) {
+          lastReceivedMsgIdRef.current = String(newMsg.id);
+          setNewMessagesBelow((prev) => prev + 1);
         }
-      };
 
-      const handleUserStopTyping = (data: any) => {
-        const sid = Number(data?.senderId);
-        const srole = (data?.senderRole || "").toLowerCase();
-        if (sid === contactId && srole === contactRole) {
-          setIsContactTyping(false);
+        // Only mark incoming messages as read when this chat is actively focused in the foreground
+        if (isActiveScreenRef.current) {
+          markReadAndRefreshUnread();
         }
-      };
+      }
+    };
 
-      const handleMessagesRead = (data: any) => {
-        const readerId = Number(data?.readerId);
-        const readerRole = (data?.readerRole || "").toLowerCase();
-        if (readerId === contactId && readerRole === contactRole) {
-          setMessages((prev) => prev.map((m) => ({ ...m, seen: 1 })));
-        }
-      };
+    const handleMessageSent = (newMsg: any) => {
+      if (!newMsg || !isMountedRef.current) return;
+      const receiverId = Number(newMsg.reciver);
+      const receiverRole = String(newMsg.receiver_role || "").toLowerCase();
 
-      const handleOnlineList = (onlineKeys: string[]) => {
-        if (!Array.isArray(onlineKeys)) return;
-        const key = `${contactRole}_${contactId}`;
-        setIsOnline(onlineKeys.includes(key));
-      };
+      if (receiverId === contactId && receiverRole === contactRole) {
+        const incomingTrimmed = (newMsg.message || "").trim();
+        const incomingFileBase = normalizeFileBasename(newMsg.file);
 
-      const handleUserOnline = (data: any) => {
-        if (Number(data?.userId) === contactId && (data?.role || "").toLowerCase() === contactRole) {
-          setIsOnline(true);
-        }
-      };
+        setMessages((prev) => {
+          if (prev.some((m) => String(m.id) === String(newMsg.id))) return prev;
 
-      const handleUserOffline = (data: any) => {
-        if (Number(data?.userId) === contactId && (data?.role || "").toLowerCase() === contactRole) {
-          setIsOnline(false);
-        }
-      };
-
-      const handleMessageDeleted = (data: any) => {
-        if (data?.messageId) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              String(m.id) === String(data.messageId)
-                ? { ...m, message: "This message was deleted", file: null, file_type: null, status: 0 }
-                : m
-            )
+          const optimisticIdx = prev.findIndex(
+            (m) =>
+              m.sending &&
+              String(m.id).startsWith("temp_") &&
+              (m.message || "").trim() === incomingTrimmed &&
+              normalizeFileBasename(m.file) === incomingFileBase
           );
+          if (optimisticIdx >= 0) {
+            const copy = [...prev];
+            copy[optimisticIdx] = { ...newMsg, sending: false };
+            return copy;
+          }
+
+          return [{ ...newMsg, sending: false }, ...prev];
+        });
+      }
+    };
+
+    const handleUserTyping = (data: any) => {
+      if (!isMountedRef.current) return;
+      const sid = Number(data?.senderId);
+      const srole = String(data?.senderRole || "").toLowerCase();
+      if (sid === contactId && srole === contactRole) {
+        setIsContactTyping(true);
+        if (contactTypingTimerRef.current) {
+          clearTimeout(contactTypingTimerRef.current);
         }
-      };
+        contactTypingTimerRef.current = setTimeout(() => {
+          if (isMountedRef.current) {
+            setIsContactTyping(false);
+          }
+          contactTypingTimerRef.current = null;
+        }, 6000);
+      }
+    };
 
-      activeSocket.on("receive_message", handleReceive);
-      activeSocket.on("user_typing", handleUserTyping);
-      activeSocket.on("user_stop_typing", handleUserStopTyping);
-      activeSocket.on("messages_read", handleMessagesRead);
-      activeSocket.on("online_users_list", handleOnlineList);
-      activeSocket.on("user_online", handleUserOnline);
-      activeSocket.on("user_offline", handleUserOffline);
-      activeSocket.on("message_deleted", handleMessageDeleted);
+    const handleUserStopTyping = (data: any) => {
+      if (!isMountedRef.current) return;
+      const sid = Number(data?.senderId);
+      const srole = String(data?.senderRole || "").toLowerCase();
+      if (sid === contactId && srole === contactRole) {
+        if (contactTypingTimerRef.current) {
+          clearTimeout(contactTypingTimerRef.current);
+          contactTypingTimerRef.current = null;
+        }
+        setIsContactTyping(false);
+      }
+    };
 
-      cleanup = () => {
-        activeSocket.off("receive_message", handleReceive);
-        activeSocket.off("user_typing", handleUserTyping);
-        activeSocket.off("user_stop_typing", handleUserStopTyping);
-        activeSocket.off("messages_read", handleMessagesRead);
-        activeSocket.off("online_users_list", handleOnlineList);
-        activeSocket.off("user_online", handleUserOnline);
-        activeSocket.off("user_offline", handleUserOffline);
-        activeSocket.off("message_deleted", handleMessageDeleted);
+    const handleMessagesRead = (data: any) => {
+      if (!isMountedRef.current) return;
+      const readerId = Number(data?.readerId);
+      const readerRole = String(data?.readerRole || "").toLowerCase();
+      if (readerId === contactId && readerRole === contactRole) {
+        setMessages((prev) => {
+          let changed = false;
+          const next = prev.map((m) => {
+            if (!m.sending && Number(m.seen) !== 1 && isMessageOutgoingRef.current(m)) {
+              changed = true;
+              return { ...m, seen: 1 };
+            }
+            return m;
+          });
+          return changed ? next : prev;
+        });
+      }
+    };
+
+    const handleOnlineList = (onlineKeys: string[]) => {
+      if (!Array.isArray(onlineKeys) || !isMountedRef.current) return;
+      const key = `${contactRole}_${contactId}`;
+      setIsOnline(onlineKeys.map((k) => String(k).toLowerCase()).includes(key));
+    };
+
+    const handleUserOnline = (data: any) => {
+      if (!isMountedRef.current) return;
+      if (
+        Number(data?.userId) === contactId &&
+        String(data?.role || "").toLowerCase() === contactRole
+      ) {
+        setIsOnline(true);
+      }
+    };
+
+    const handleUserOffline = (data: any) => {
+      if (!isMountedRef.current) return;
+      if (
+        Number(data?.userId) === contactId &&
+        String(data?.role || "").toLowerCase() === contactRole
+      ) {
+        setIsOnline(false);
+      }
+    };
+
+    const handleMessageDeleted = (data: any) => {
+      if (!isMountedRef.current || !data?.messageId) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          String(m.id) === String(data.messageId)
+            ? {
+                ...m,
+                message: "This message was deleted",
+                file: null,
+                file_type: null,
+                status: 0,
+              }
+            : m
+        )
+      );
+    };
+
+    const handleReconnect = () => {
+      if (!isMountedRef.current || !hasLoadedConversationRef.current) return;
+      if (isActiveScreenRef.current) {
+        fetchConversation(true);
+      }
+    };
+
+    const attachToSocket = (sock: Socket | null) => {
+      if (activeSocket === sock) return;
+      if (detachListeners) {
+        detachListeners();
+        detachListeners = null;
+      }
+      activeSocket = sock;
+      if (!sock) return;
+
+      sock.on("connect", handleReconnect);
+      sock.on("receive_message", handleReceive);
+      sock.on("message_sent", handleMessageSent);
+      sock.on("user_typing", handleUserTyping);
+      sock.on("user_stop_typing", handleUserStopTyping);
+      sock.on("messages_read", handleMessagesRead);
+      sock.on("online_users_list", handleOnlineList);
+      sock.on("user_online", handleUserOnline);
+      sock.on("user_offline", handleUserOffline);
+      sock.on("message_deleted", handleMessageDeleted);
+
+      detachListeners = () => {
+        sock.off("connect", handleReconnect);
+        sock.off("receive_message", handleReceive);
+        sock.off("message_sent", handleMessageSent);
+        sock.off("user_typing", handleUserTyping);
+        sock.off("user_stop_typing", handleUserStopTyping);
+        sock.off("messages_read", handleMessagesRead);
+        sock.off("online_users_list", handleOnlineList);
+        sock.off("user_online", handleUserOnline);
+        sock.off("user_offline", handleUserOffline);
+        sock.off("message_deleted", handleMessageDeleted);
       };
     };
 
-    setupChatSocket();
+    const unsubscribeSocketChange = subscribeSocketChange((nextSocket) => {
+      if (!isEffectActive) return;
+      attachToSocket(nextSocket);
+    });
+
+    connectSocket(token).then((sock) => {
+      if (isEffectActive && sock) {
+        attachToSocket(sock);
+      }
+    });
 
     return () => {
-      if (cleanup) cleanup();
+      isEffectActive = false;
+      unsubscribeSocketChange();
+      if (detachListeners) {
+        detachListeners();
+        detachListeners = null;
+      }
+      activeSocket = null;
     };
-  }, [token, contactId, contactRole, fetchUnreadCount]);
+  }, [
+    token,
+    isValidContact,
+    contactId,
+    contactRole,
+    markReadAndRefreshUnread,
+    fetchConversation,
+  ]);
 
-  // Handle typing input
-  const handleInputChange = (text: string) => {
-    setInputText(text);
+  const handleInputChange = useCallback(
+    (text: string) => {
+      setInputText(text);
+      if (!isValidContact) return;
 
-    emitTyping(contactId, contactRole);
+      if (typingTimerRef.current) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
 
-    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-    typingTimerRef.current = setTimeout(() => {
-      emitStopTyping(contactId, contactRole);
-    }, 2000);
+      if (text.trim().length === 0) {
+        emitStopTyping(contactId, contactRole);
+        return;
+      }
+
+      emitTyping(contactId, contactRole);
+      typingTimerRef.current = setTimeout(() => {
+        emitStopTyping(contactId, contactRole);
+        typingTimerRef.current = null;
+      }, 2000);
+    },
+    [isValidContact, contactId, contactRole]
+  );
+
+  const handleOpenAttachMenu = useCallback(() => {
+    setShowAttachMenu(true);
+  }, []);
+
+  const handleRemoveAttachment = useCallback(() => {
+    setSelectedAttachment(null);
+  }, []);
+
+  const validateAttachmentSize = async (
+    uri: string,
+    reportedSize?: number | null
+  ): Promise<boolean> => {
+    const fileSize = await getLocalFileSize(uri, reportedSize);
+    if (fileSize > MAX_ATTACHMENT_BYTES) {
+      appDialog.alert(
+        "File Too Large",
+        "Attachments must be 15 MB or smaller. Please choose a smaller file."
+      );
+      return false;
+    }
+    return true;
   };
 
-  // Pick image from gallery
   const handlePickImage = async () => {
+    const pickGen = conversationGenRef.current;
     setShowAttachMenu(false);
+    await waitForSheetDismissOnIOS();
+    if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
+        mediaTypes: ["images"],
         quality: 0.8,
         allowsEditing: false,
       });
 
+      if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
       if (!result.canceled && result.assets && result.assets.length > 0) {
         const asset = result.assets[0];
+        if (!(await validateAttachmentSize(asset.uri, asset.fileSize))) return;
+        if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
+        const inferredName =
+          asset.fileName || extractSafeFilename(asset.uri, `Photo_${Date.now()}.jpg`);
+        const inferredMime = inferMimeType(inferredName, asset.mimeType || undefined, asset.uri);
         setSelectedAttachment({
           uri: asset.uri,
-          name: asset.fileName || "Photo.jpg",
-          type: asset.mimeType || "image/jpeg",
+          name: inferredName,
+          type: inferredMime === "*/*" ? "image/jpeg" : inferredMime,
           size: asset.fileSize,
         });
       }
     } catch {
-      Alert.alert("Error", "Failed to select photo");
+      if (isMountedRef.current) {
+        appDialog.alert("Error", "Failed to select photo");
+      }
     }
   };
 
-  // Capture photo with camera
   const handleTakePhoto = async () => {
+    const pickGen = conversationGenRef.current;
     setShowAttachMenu(false);
+    await waitForSheetDismissOnIOS();
+    if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
     try {
       const { status } = await ImagePicker.requestCameraPermissionsAsync();
+      if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
       if (status !== "granted") {
-        Alert.alert("Permission Denied", "Camera permission is required to capture photos.");
+        appDialog.alert("Permission Denied", "Camera permission is required to capture photos.");
         return;
       }
 
       const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
+        mediaTypes: ["images"],
         quality: 0.8,
       });
 
+      if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
       if (!result.canceled && result.assets && result.assets.length > 0) {
         const asset = result.assets[0];
+        if (!(await validateAttachmentSize(asset.uri, asset.fileSize))) return;
+        if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
+        const inferredName =
+          asset.fileName || extractSafeFilename(asset.uri, `Photo_${Date.now()}.jpg`);
+        const inferredMime = inferMimeType(inferredName, asset.mimeType || undefined, asset.uri);
         setSelectedAttachment({
           uri: asset.uri,
-          name: asset.fileName || `Photo_${Date.now()}.jpg`,
-          type: asset.mimeType || "image/jpeg",
+          name: inferredName,
+          type: inferredMime === "*/*" ? "image/jpeg" : inferredMime,
           size: asset.fileSize,
         });
       }
     } catch {
-      Alert.alert("Error", "Failed to capture photo");
+      if (isMountedRef.current) {
+        appDialog.alert("Error", "Failed to capture photo");
+      }
     }
   };
 
-  // Pick document / PDF
   const handlePickDocument = async () => {
+    const pickGen = conversationGenRef.current;
     setShowAttachMenu(false);
+    await waitForSheetDismissOnIOS();
+    if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: [
           "application/pdf",
           "application/msword",
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.ms-excel",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "text/csv",
+          "application/vnd.ms-powerpoint",
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
           "text/plain",
           "image/*",
         ],
         copyToCacheDirectory: true,
       });
 
+      if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
       if (!result.canceled && result.assets && result.assets.length > 0) {
         const asset = result.assets[0];
+        if (!(await validateAttachmentSize(asset.uri, asset.size))) return;
+        if (!isMountedRef.current || pickGen !== conversationGenRef.current) return;
+
+        const inferredName = asset.name || extractSafeFilename(asset.uri, "Document");
+        const inferredMime = inferMimeType(inferredName, asset.mimeType || undefined, asset.uri);
         setSelectedAttachment({
           uri: asset.uri,
-          name: asset.name || "Document.pdf",
-          type: asset.mimeType || "application/pdf",
+          name: inferredName,
+          type: inferredMime === "*/*" ? "application/octet-stream" : inferredMime,
           size: asset.size,
         });
       }
     } catch {
-      Alert.alert("Error", "Failed to select document");
+      if (isMountedRef.current) {
+        appDialog.alert("Error", "Failed to select document");
+      }
     }
   };
 
-  // Upload attachment helper
   const uploadAttachmentFile = async (asset: SelectedAttachment) => {
+    const fileSize = await getLocalFileSize(asset.uri, asset.size);
+    if (fileSize > MAX_ATTACHMENT_BYTES) {
+      throw new Error("Attachments must be 15 MB or smaller.");
+    }
+
     const formData = new FormData();
-    const filename = asset.name || asset.uri.split("/").pop() || "upload.jpg";
-    const match = /\.(\w+)$/.exec(filename);
-    const type = asset.type || (match ? `image/${match[1]}` : "application/octet-stream");
+    const filename = asset.name || extractSafeFilename(asset.uri, "attachment");
+    const inferredMime = inferMimeType(filename, asset.type || undefined, asset.uri);
+    const type = inferredMime === "*/*" ? "application/octet-stream" : inferredMime;
 
     formData.append("file", {
-      uri: Platform.OS === "android" ? asset.uri : asset.uri.replace("file://", ""),
+      uri: asset.uri,
       name: filename,
       type,
     } as any);
@@ -424,199 +968,104 @@ export default function ChatScreen() {
     };
   };
 
-  // Direct download attachment into application folder
-  const handleDownloadAttachment = async (url: string, filename?: string) => {
-    if (!url || downloadingUrl) return;
-    setDownloadingUrl(url);
+  const handleDownloadAttachment = useCallback(
+    async (url: string, filename?: string, fileType?: string) => {
+      if (!url || downloadingUrlRef.current) return;
+      const downloadGen = conversationGenRef.current;
+      downloadingUrlRef.current = url;
+      setDownloadingUrl(url);
 
-    try {
-      const cleanName = filename || url.split("/").pop() || `file_${Date.now()}`;
-      const baseDir = FileSystem.documentDirectory || FileSystem.cacheDirectory || "";
-      const downloadFolder = `${baseDir}downloads/`;
+      try {
+        const result = await saveRemoteFileToDevice(url, filename, fileType);
+        if (!isMountedRef.current) return;
 
-      // Ensure directory exists
-      const dirInfo = await FileSystem.getInfoAsync(downloadFolder);
-      if (!dirInfo.exists) {
-        await FileSystem.makeDirectoryAsync(downloadFolder, { intermediates: true });
-      }
-
-      const destinationUri = `${downloadFolder}${cleanName}`;
-
-      // Check if already downloaded
-      const existingInfo = await FileSystem.getInfoAsync(destinationUri);
-      if (existingInfo.exists) {
-        setDownloadedFiles((prev) => ({ ...prev, [url]: destinationUri }));
-        Toast.show({
-          type: "info",
-          text1: "Already downloaded",
-        });
-        setDownloadingUrl(null);
-        return;
-      }
-
-      Toast.show({
-        type: "info",
-        text1: "Downloading...",
-      });
-
-      const downloadResult = await FileSystem.downloadAsync(url, destinationUri);
-
-      if (downloadResult.status === 200) {
-        setDownloadedFiles((prev) => ({ ...prev, [url]: downloadResult.uri }));
-        Toast.show({
-          type: "success",
-          text1: "Downloaded successfully",
-        });
-      } else {
-        throw new Error(`Download failed with status ${downloadResult.status}`);
-      }
-    } catch (err: any) {
-      console.warn("Direct download error:", err);
-      Toast.show({
-        type: "error",
-        text1: "Download failed",
-        text2: "Please try again",
-      });
-    } finally {
-      setDownloadingUrl(null);
-    }
-  };
-
-  // Open document using system PDF / document viewer (Google Drive PDF viewer, Adobe, etc.)
-  const openDocumentWithSystemViewer = async (
-    url: string,
-    filename?: string,
-    fileType?: string
-  ) => {
-    try {
-      const rawName = filename || url.split("/").pop() || "document.pdf";
-      let safeName = rawName.split("?")[0].replace(/[^a-zA-Z0-9._-]/g, "_");
-
-      const isPdf = Boolean(
-        (fileType && fileType.toLowerCase().includes("pdf")) ||
-        /\.pdf$/i.test(safeName) ||
-        /\.pdf$/i.test(url)
-      );
-
-      if (isPdf && !safeName.toLowerCase().endsWith(".pdf")) {
-        safeName += ".pdf";
-      }
-
-      const mimeType = isPdf ? "application/pdf" : (fileType || "*/*");
-      const localDir = FileSystem.cacheDirectory || FileSystem.documentDirectory || "";
-      const destinationUri = `${localDir}${safeName}`;
-
-      const fileInfo = await FileSystem.getInfoAsync(destinationUri);
-      let localUri = destinationUri;
-      if (!fileInfo.exists) {
-        const downloadRes = await FileSystem.downloadAsync(url, destinationUri);
-        if (downloadRes.status !== 200 && downloadRes.status !== 304) {
-          throw new Error(`Failed to download file (Status ${downloadRes.status})`);
-        }
-        localUri = downloadRes.uri;
-      }
-      setDownloadedFiles((prev) => ({ ...prev, [url]: localUri }));
-
-      if (Platform.OS === "android") {
-        // Use Sharing.shareAsync to invoke Android's system "Open with" chooser dialog.
-        // This explicitly prompts the user to choose between Adobe Acrobat, Google Drive PDF Viewer, etc.
-        try {
-          if (await Sharing.isAvailableAsync()) {
-            await Sharing.shareAsync(localUri, {
-              mimeType,
-              dialogTitle: "Open with",
-            });
-            return;
+        if (result.saved) {
+          if (downloadGen === conversationGenRef.current) {
+            verifiedUrlsRef.current.add(url);
+            setDownloadedFiles((prev) => ({ ...prev, [url]: result.uri || url }));
           }
-        } catch (shareErr) {
-          console.warn("Sharing chooser unavailable, falling back to IntentLauncher:", shareErr);
+          if (result.alreadyExists) {
+            Toast.show({
+              type: "info",
+              text1: "Already downloaded",
+              text2: "This file is already saved on your device.",
+            });
+          } else if (result.usedFallback) {
+            const folderLabel = result.category === "images" ? "Images" : "Documents";
+            Toast.show({
+              type: "success",
+              text1: "Saved to app storage",
+              text2: `Saved in app ${folderLabel} folder.`,
+            });
+          } else {
+            Toast.show({
+              type: "success",
+              text1: "Downloaded successfully",
+            });
+          }
         }
-
-        const contentUri = await FileSystem.getContentUriAsync(localUri);
-        await IntentLauncher.startActivityAsync("android.intent.action.VIEW", {
-          data: contentUri,
-          flags: 1, // FLAG_GRANT_READ_URI_PERMISSION
-          type: mimeType,
-        });
-        return;
-      }
-
-      // iOS fallback: in-app Safari / QuickLook viewer
-      await WebBrowser.openBrowserAsync(url);
-    } catch (err: any) {
-      console.warn("openDocumentWithSystemViewer error:", err);
-      Alert.alert(
-        "Cannot Open Document",
-        "Could not open this document with the system PDF viewer. Please ensure Google Drive, Adobe Acrobat, or another PDF reader app is installed."
-      );
-    }
-  };
-
-  // Open image in Google Photos or Device Gallery
-  const openImageInGallery = async (url: string) => {
-    try {
-      const rawName = url.split("/").pop() || `photo_${Date.now()}.jpg`;
-      let safeName = rawName.split("?")[0].replace(/[^a-zA-Z0-9._-]/g, "_");
-      if (!/\.(jpe?g|png|webp|gif)$/i.test(safeName)) {
-        safeName += ".jpg";
-      }
-
-      const localDir = FileSystem.cacheDirectory || FileSystem.documentDirectory || "";
-      const destinationUri = `${localDir}${safeName}`;
-
-      const fileInfo = await FileSystem.getInfoAsync(destinationUri);
-      let localUri = destinationUri;
-      if (!fileInfo.exists) {
-        const downloadRes = await FileSystem.downloadAsync(url, destinationUri);
-        if (downloadRes.status !== 200 && downloadRes.status !== 304) {
-          throw new Error(`Failed to load image (Status ${downloadRes.status})`);
-        }
-        localUri = downloadRes.uri;
-      }
-      setDownloadedFiles((prev) => ({ ...prev, [url]: localUri }));
-
-      if (Platform.OS === "android") {
-        try {
-          const contentUri = await FileSystem.getContentUriAsync(localUri);
-          await IntentLauncher.startActivityAsync("android.intent.action.VIEW", {
-            data: contentUri,
-            flags: 1,
-            type: "image/*",
+      } catch (err: any) {
+        console.warn("Direct download error:", err);
+        if (isMountedRef.current) {
+          Toast.show({
+            type: "error",
+            text1: "Download failed",
+            text2: "Please try again",
           });
-          return;
-        } catch (intentErr) {
-          console.warn("IntentLauncher gallery view failed, trying chooser:", intentErr);
-          if (await Sharing.isAvailableAsync()) {
-            await Sharing.shareAsync(localUri, {
-              mimeType: "image/jpeg",
-              dialogTitle: "Open image with",
-            });
-            return;
-          }
-          throw intentErr;
+        }
+      } finally {
+        downloadingUrlRef.current = null;
+        if (isMountedRef.current && downloadGen === conversationGenRef.current) {
+          setDownloadingUrl(null);
         }
       }
+    },
+    []
+  );
 
-      // iOS fallback
-      await WebBrowser.openBrowserAsync(url);
-    } catch (err: any) {
-      console.warn("openImageInGallery error:", err);
-      Alert.alert(
-        "Cannot Open Image",
-        "Could not open the image in the Photos/Gallery app. Please make sure Google Photos or a Gallery app is installed."
-      );
-    }
-  };
+  const handlePreviewImage = useCallback(
+    (url: string) => {
+      Keyboard.dismiss();
+      router.push({
+        pathname: "/image-viewer",
+        params: { url, title: contactName },
+      });
+    },
+    [router, contactName]
+  );
 
-  // Send message
+  const handleOpenDocument = useCallback(
+    async (url: string, filename?: string, fileType?: string) => {
+      try {
+        await openDocumentInSystemViewer(url, filename, fileType);
+      } catch (err: any) {
+        console.warn("openDocumentInSystemViewer error:", err);
+        appDialog.alert(
+          "Cannot Open Document",
+          "Could not open this document with the system viewer. Please ensure a compatible document viewer app is installed."
+        );
+      }
+    },
+    []
+  );
+
   const handleSendMessage = async () => {
-    const trimmed = inputText.trim();
+    if (!isValidContact) return;
+    const rawCaption = inputText;
+    const trimmed = rawCaption.trim();
     if ((!trimmed && !selectedAttachment) || sending || uploadingAttachment) return;
 
-    emitStopTyping(contactId, contactRole);
-    setInputText("");
+    const sendGen = conversationGenRef.current;
+    const targetContactId = contactId;
+    const targetContactRole = contactRole;
+
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    emitStopTyping(targetContactId, targetContactRole);
+
     const attachmentToSend = selectedAttachment;
-    setSelectedAttachment(null);
     setSending(true);
 
     let uploadedFileUrl: string | null = null;
@@ -626,27 +1075,35 @@ export default function ChatScreen() {
       setUploadingAttachment(true);
       try {
         const uploadRes = await uploadAttachmentFile(attachmentToSend);
+        if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
         uploadedFileUrl = uploadRes.filePath;
         uploadedFileType = uploadRes.fileType;
       } catch (err: any) {
+        if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
         setUploadingAttachment(false);
         setSending(false);
-        Alert.alert("Upload Failed", err?.message || "Failed to upload file");
+        appDialog.alert("Upload Failed", err?.message || "Failed to upload file");
+        setInputText(rawCaption);
         setSelectedAttachment(attachmentToSend);
         return;
       }
       setUploadingAttachment(false);
     }
 
+    if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
+
+    setInputText("");
+    setSelectedAttachment(null);
+
     const tempId = `temp_${Date.now()}`;
-    const studentId = Number(user?.id || 0);
+    const studentId = getMyStudentId(user);
 
     const optimisticMessage: ChatMessage = {
       id: tempId,
       sender: studentId,
       sender_role: "student",
-      reciver: contactId,
-      receiver_role: contactRole,
+      reciver: targetContactId,
+      receiver_role: targetContactRole,
       message: trimmed,
       file: uploadedFileUrl,
       file_type: uploadedFileType,
@@ -657,351 +1114,217 @@ export default function ChatScreen() {
 
     setMessages((prev) => [optimisticMessage, ...prev]);
 
-    // Try sending over Socket.IO first
+    if (isScrolledUpRef.current) {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      isScrolledUpRef.current = false;
+      setShowScrollToBottom(false);
+      setNewMessagesBelow(0);
+    }
+
+    const finalizeMessageSuccess = (saved: ChatMessage) => {
+      if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
+      setMessages((prev) => {
+        const alreadyPresent = prev.some((m) => String(m.id) === String(saved.id));
+        if (alreadyPresent) {
+          return prev.filter((m) => m.id !== tempId);
+        }
+        return prev.map((m) => (m.id === tempId ? { ...saved, sending: false } : m));
+      });
+    };
+
+    const handleSendFailure = (errMsg?: string) => {
+      if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setInputText((curr) => (curr.trim().length === 0 ? rawCaption : curr));
+      if (attachmentToSend) {
+        setSelectedAttachment((curr) => curr ?? attachmentToSend);
+      }
+      Toast.show({
+        type: "error",
+        text1: "Failed to send message",
+        text2: errMsg || "Please check your connection and try again.",
+      });
+    };
+
     emitSendMessage(
       {
-        receiverId: contactId,
-        receiverRole: contactRole,
+        receiverId: targetContactId,
+        receiverRole: targetContactRole,
         message: trimmed,
         file: uploadedFileUrl,
         fileType: uploadedFileType,
       },
       (res: any) => {
+        if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
+
         if (res?.success && res.data) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === tempId ? { ...res.data, sending: false } : m))
-          );
+          finalizeMessageSuccess(res.data);
           setSending(false);
-        } else {
-          // Fallback to REST API
+        } else if (res?.timedOut) {
+          // Server may have already persisted the message — never re-POST via REST!
+          setSending(false);
+          Toast.show({
+            type: "info",
+            text1: "Delivery delayed",
+            text2: "Refreshing conversation to confirm delivery...",
+          });
+          fetchConversation(true);
+        } else if (res?.disconnected) {
+          // Socket is explicitly offline — safely fall back to REST API
           messageService
             .sendMessage({
-              receiverId: contactId,
-              receiverRole: contactRole,
+              receiverId: targetContactId,
+              receiverRole: targetContactRole,
               message: trimmed,
               file: uploadedFileUrl,
               fileType: uploadedFileType,
             })
             .then((restRes) => {
+              if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
               if (restRes.success && restRes.data) {
-                setMessages((prev) =>
-                  prev.map((m) => (m.id === tempId ? { ...restRes.data!, sending: false } : m))
-                );
+                finalizeMessageSuccess(restRes.data);
               } else {
-                setMessages((prev) => prev.filter((m) => m.id !== tempId));
+                handleSendFailure(restRes.error);
               }
             })
-            .catch(() => {
-              setMessages((prev) => prev.filter((m) => m.id !== tempId));
+            .catch((err: any) => {
+              if (!isMountedRef.current || sendGen !== conversationGenRef.current) return;
+              handleSendFailure(err?.message);
             })
             .finally(() => {
-              setSending(false);
+              if (isMountedRef.current && sendGen === conversationGenRef.current) {
+                setSending(false);
+              }
             });
+        } else {
+          handleSendFailure(res?.error);
+          setSending(false);
         }
       }
     );
   };
 
-  const formatBubbleTime = (timeStr?: string) => {
-    if (!timeStr) return "";
-    try {
-      const d = new Date(timeStr);
-      if (isNaN(d.getTime())) return "";
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    } catch {
-      return "";
+  const handleListScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const offsetY = event.nativeEvent.contentOffset.y;
+    if (offsetY > 220 && !isScrolledUpRef.current) {
+      isScrolledUpRef.current = true;
+      setShowScrollToBottom(true);
+    } else if (offsetY <= 120 && isScrolledUpRef.current) {
+      isScrolledUpRef.current = false;
+      setShowScrollToBottom(false);
+      setNewMessagesBelow(0);
     }
-  };
+  }, []);
 
-  const isMessageOutgoing = (item: ChatMessage) => {
-    const senderId = Number(item.sender);
-    const senderRole = (item.sender_role || "").toLowerCase();
-    const receiverId = Number(item.reciver);
-    const receiverRole = (item.receiver_role || "").toLowerCase();
+  const handleScrollToBottom = useCallback(() => {
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    isScrolledUpRef.current = false;
+    setShowScrollToBottom(false);
+    setNewMessagesBelow(0);
+  }, []);
 
-    // 1. If sender ID matches contact, this is an incoming message from the contact
-    if (contactId && senderId === contactId && (!contactRole || senderRole === contactRole)) {
-      return false;
-    }
+  const handleLongPressMessage = useCallback(
+    (item: ChatMessage) => {
+      if (!item.id || item.sending || Number(item.status) === 0) return;
+      if (!isMessageOutgoing(item)) return;
 
-    // 2. If receiver ID matches contact, this is an outgoing message sent to the contact
-    if (contactId && receiverId === contactId && (!contactRole || receiverRole === contactRole)) {
-      return true;
-    }
+      const deleteGen = conversationGenRef.current;
 
-    // 3. Match against current logged-in student user ID
-    const myId = Number(user?.id || (user as any)?.studentId || (user as any)?.student_id || (user as any)?.userId || 0);
-    if (myId > 0) {
-      if (senderId === myId) return true;
-      if (receiverId === myId) return false;
-    }
-
-    // 4. Role-based fallback: if contact is not a student, sender being student means outgoing
-    if (senderRole === "student" && contactRole !== "student") {
-      return true;
-    }
-    if (receiverRole === "student" && contactRole !== "student") {
-      return false;
-    }
-
-    // 5. Direct ID comparison fallback
-    if (contactId && senderId === contactId) return false;
-    if (contactId && receiverId === contactId) return true;
-
-    return false;
-  };
-
-  const handleLongPressMessage = (item: ChatMessage) => {
-    if (!item.id || item.sending || Number(item.status) === 0) return;
-    const isOutgoing = isMessageOutgoing(item);
-    if (!isOutgoing) return;
-
-    Alert.alert(
-      "Delete Message",
-      "Are you sure you want to delete this message for everyone?",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Delete",
-          style: "destructive",
-          onPress: async () => {
-            const msgId = item.id;
-            setMessages((prev) =>
-              prev.map((m) =>
-                String(m.id) === String(msgId)
-                  ? { ...m, message: "This message was deleted", file: null, file_type: null, status: 0 }
-                  : m
-              )
-            );
-            try {
-              await messageService.deleteMessage(msgId);
-            } catch (err: any) {
-              console.warn("Failed to delete message:", err?.message);
-              Alert.alert("Error", err?.message || "Failed to delete message");
-              fetchConversation(true);
-            }
+      appDialog.alert(
+        "Delete Message",
+        "Are you sure you want to delete this message for everyone?",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Delete",
+            style: "destructive",
+            onPress: async () => {
+              if (!isMountedRef.current || deleteGen !== conversationGenRef.current) return;
+              const msgId = item.id;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  String(m.id) === String(msgId)
+                    ? {
+                        ...m,
+                        message: "This message was deleted",
+                        file: null,
+                        file_type: null,
+                        status: 0,
+                      }
+                    : m
+                )
+              );
+              try {
+                await messageService.deleteMessage(msgId);
+              } catch (err: any) {
+                if (!isMountedRef.current || deleteGen !== conversationGenRef.current) return;
+                console.warn("Failed to delete message:", err?.message);
+                appDialog.alert("Error", err?.message || "Failed to delete message");
+                fetchConversation(true);
+              }
+            },
           },
-        },
-      ]
-    );
-  };
-
-  const renderMessageItem = ({ item }: { item: ChatMessage }) => {
-    const isOutgoing = isMessageOutgoing(item);
-    const isDeleted = Number(item.status) === 0;
-    const fileFullUrl = !isDeleted && item.file ? getFileUrl(item.file) : null;
-    const isImage =
-      !isDeleted &&
-      Boolean(item.file) &&
-      (Boolean(item.file_type?.startsWith("image/")) || /\.(png|jpe?g|webp|gif|svg)$/i.test(item.file || ""));
-    const isDoc = !isDeleted && Boolean(item.file) && !isImage;
-
-    return (
-      <View style={styles.messageItemContainer}>
-        <View
-          style={[
-            styles.messageRow,
-            isOutgoing ? styles.outgoingRow : styles.incomingRow,
-          ]}
-        >
-        <TouchableOpacity
-          activeOpacity={0.9}
-          onLongPress={isDeleted ? undefined : () => handleLongPressMessage(item)}
-          delayLongPress={300}
-          style={[
-            styles.bubble,
-            isDeleted
-              ? [
-                  styles.incomingBubble,
-                  {
-                    backgroundColor: isDark ? colors.surfaceSubtle : "#F1F5F9",
-                    borderColor: colors.border,
-                    borderStyle: "dashed" as const,
-                  },
-                ]
-              : isOutgoing
-              ? [styles.outgoingBubble, { backgroundColor: colors.primary }]
-              : [
-                  styles.incomingBubble,
-                  {
-                    backgroundColor: isDark ? colors.surfaceSubtle : "#F1F5F9",
-                    borderColor: colors.border,
-                  },
-                ],
-          ]}
-        >
-          {isDeleted ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <Ionicons name="ban-outline" size={13} color={colors.textMuted} />
-              <Text
-                style={[
-                  styles.messageText,
-                  {
-                    color: colors.textMuted,
-                    fontStyle: "italic",
-                  },
-                ]}
-              >
-                {item.message || "This message was deleted"}
-              </Text>
-            </View>
-          ) : (
-            <>
-              {/* Image Attachment */}
-              {isImage && fileFullUrl && (
-                <TouchableOpacity
-                  activeOpacity={0.9}
-                  onPress={() => setPreviewImage(fileFullUrl)}
-                  style={styles.attachmentImageWrapper}
-                >
-                  <Image
-                    source={{ uri: fileFullUrl }}
-                    style={styles.attachmentImage}
-                    resizeMode="cover"
-                  />
-                </TouchableOpacity>
-              )}
-
-              {/* Document / PDF Attachment */}
-              {isDoc && fileFullUrl && (
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  onPress={() => openDocumentWithSystemViewer(fileFullUrl, item.file?.split("/").pop(), item.file_type || undefined)}
-                  style={[
-                    styles.docAttachment,
-                    {
-                      backgroundColor: isOutgoing
-                        ? "rgba(255, 255, 255, 0.16)"
-                        : isDark
-                        ? colors.surface
-                        : "#FFFFFF",
-                      borderColor: isOutgoing
-                        ? "rgba(255, 255, 255, 0.25)"
-                        : isDark
-                        ? colors.border
-                        : "#E2E8F0",
-                    },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.docIconWrapper,
-                      {
-                        backgroundColor: isOutgoing
-                          ? "rgba(255, 255, 255, 0.25)"
-                          : isDark
-                          ? colors.primary + "22"
-                          : "#EFF6FF",
-                      },
-                    ]}
-                  >
-                    <Ionicons
-                      name="document-text"
-                      size={20}
-                      color={isOutgoing ? "#FFFFFF" : colors.primary}
-                    />
-                  </View>
-                  <View style={styles.docInfo}>
-                    <Text
-                      style={[
-                        styles.docName,
-                        { color: isOutgoing ? "#FFFFFF" : colors.textPrimary },
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {item.file?.split("/").pop() || "Document"}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.docAction,
-                        {
-                          color: isOutgoing
-                            ? "rgba(255, 255, 255, 0.85)"
-                            : colors.primary,
-                        },
-                      ]}
-                    >
-                      Tap to open in viewer
-                    </Text>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.docDownloadBtn}
-                    onPress={() => handleDownloadAttachment(fileFullUrl, item.file?.split("/").pop())}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    disabled={downloadingUrl === fileFullUrl}
-                  >
-                    {downloadingUrl === fileFullUrl ? (
-                      <ActivityIndicator size="small" color={isOutgoing ? "#FFFFFF" : colors.primary} />
-                    ) : downloadedFiles[fileFullUrl] ? (
-                      <Ionicons
-                        name="checkmark-circle"
-                        size={22}
-                        color={isOutgoing ? "#6EE7B7" : "#10B981"}
-                      />
-                    ) : (
-                      <Ionicons
-                        name="arrow-down-circle-outline"
-                        size={22}
-                        color={isOutgoing ? "rgba(255, 255, 255, 0.95)" : colors.primary}
-                      />
-                    )}
-                  </TouchableOpacity>
-                </TouchableOpacity>
-              )}
-
-              {/* Text Message */}
-              {Boolean(item.message) && (
-                <Text
-                  style={[
-                    styles.messageText,
-                    { color: isOutgoing ? "#FFFFFF" : colors.textPrimary },
-                    Boolean(isImage || isDoc) && { marginTop: 6 },
-                  ]}
-                >
-                  {item.message}
-                </Text>
-              )}
-            </>
-          )}
-
-          <View style={styles.bubbleFooter}>
-            <Text
-              style={[
-                styles.bubbleTime,
-                {
-                  color: isDeleted
-                    ? colors.textMuted
-                    : isOutgoing
-                    ? "rgba(255, 255, 255, 0.75)"
-                    : colors.textMuted,
-                },
-              ]}
-            >
-              {formatBubbleTime(item.time || item.created_at)}
-            </Text>
-
-            {!isDeleted && isOutgoing && (
-              <View style={styles.checkIconWrapper}>
-                {item.sending ? (
-                  <Ionicons name="time-outline" size={12} color="rgba(255, 255, 255, 0.75)" />
-                ) : item.seen === 1 ? (
-                  <Ionicons name="checkmark-done" size={14} color="#67E8F9" />
-                ) : (
-                  <Ionicons name="checkmark" size={13} color="rgba(255, 255, 255, 0.75)" />
-                )}
-              </View>
-            )}
-          </View>
-        </TouchableOpacity>
-      </View>
-    </View>
+        ]
+      );
+    },
+    [isMessageOutgoing, fetchConversation]
   );
-  };
+
+  const isBusySending = sending || uploadingAttachment;
+  const roleBadgeBg = isAdminContact
+    ? isDark
+      ? "rgba(245, 158, 11, 0.18)"
+      : "#FEF3C7"
+    : isDark
+    ? "rgba(91, 120, 246, 0.2)"
+    : colors.primaryLight;
+  const roleBadgeTextColor = isAdminContact
+    ? isDark
+      ? "#FBBF24"
+      : "#B45309"
+    : colors.primary;
+
+  const chatCanvasBg = isDark ? "#111622" : colors.background;
+  const composerSurfaceBg = isDark ? "#1B2232" : colors.surface;
+
+  const renderMessageItem = useCallback(
+    ({ item, index }: { item: ChatMessage; index: number }) => {
+      const olderMessage = index < messages.length - 1 ? messages[index + 1] : null;
+      const outgoing = isMessageOutgoing(item);
+      const isSameSenderAsAbove =
+        olderMessage !== null && isMessageOutgoing(olderMessage) === outgoing;
+      const itemFileUrl =
+        Number(item.status) !== 0 && item.file ? getFileUrl(item.file) : "";
+
+      return (
+        <ChatMessageBubble
+          item={item}
+          olderMessage={olderMessage}
+          isOutgoing={outgoing}
+          isSameSenderAsAbove={isSameSenderAsAbove}
+          isDownloaded={Boolean(itemFileUrl && downloadedFiles[itemFileUrl])}
+          isDownloading={Boolean(itemFileUrl && downloadingUrl === itemFileUrl)}
+          onLongPress={handleLongPressMessage}
+          onPreviewImage={handlePreviewImage}
+          onOpenDocument={handleOpenDocument}
+          onDownloadFile={handleDownloadAttachment}
+        />
+      );
+    },
+    [
+      messages,
+      isMessageOutgoing,
+      downloadedFiles,
+      downloadingUrl,
+      handleLongPressMessage,
+      handlePreviewImage,
+      handleOpenDocument,
+      handleDownloadAttachment,
+    ]
+  );
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
-      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} />
-
+    <View style={[styles.container, { backgroundColor: chatCanvasBg }]}>
       {/* Top Header Bar */}
       <View
         style={[
@@ -1015,7 +1338,10 @@ export default function ChatScreen() {
       >
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={() => {
+            Keyboard.dismiss();
+            router.back();
+          }}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
           <Ionicons name="chevron-back" size={26} color={colors.textPrimary} />
@@ -1028,35 +1354,40 @@ export default function ChatScreen() {
             size={40}
             style={styles.headerAvatar}
           />
-          {isOnline && <View style={styles.headerOnlineBadge} />}
+          {isOnline && (
+            <View style={[styles.headerOnlineBadge, { borderColor: colors.headerBg }]} />
+          )}
         </View>
 
         <View style={styles.headerInfo}>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]} numberOfLines={1}>
-            {contactName}
-          </Text>
+          <View style={styles.headerTitleRow}>
+            <Text style={[styles.headerTitle, { color: colors.textPrimary }]} numberOfLines={1}>
+              {contactName}
+            </Text>
+            <View style={[styles.headerRoleBadge, { backgroundColor: roleBadgeBg }]}>
+              <Text style={[styles.headerRoleBadgeText, { color: roleBadgeTextColor }]}>
+                {contactRoleLabel}
+              </Text>
+            </View>
+          </View>
           <Text
             style={[
               styles.headerSubtitle,
               { color: isContactTyping ? colors.primary : colors.textMuted },
             ]}
+            numberOfLines={1}
           >
             {isContactTyping
               ? "Typing..."
               : isOnline
               ? "Online"
-              : `${contactClass}${contactCode ? ` (${contactCode})` : ""}`}
+              : `${contactSubtitleDefault}${contactCode ? ` (${contactCode})` : ""}`}
           </Text>
         </View>
       </View>
 
-      {/* Main Conversation & Input with KeyboardAvoidingView */}
-      <KeyboardAvoidingView
-        style={styles.keyboardContainer}
-        behavior={Platform.OS === "ios" ? "padding" : (isKeyboardVisible ? "height" : undefined)}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
-      >
-        {/* Main Chat Message List */}
+      {/* Main Conversation Area */}
+      <View style={styles.keyboardContainer}>
         {loading ? (
           <View style={styles.loadingCenter}>
             <ActivityIndicator size="large" color={colors.primary} />
@@ -1064,315 +1395,102 @@ export default function ChatScreen() {
               Loading conversation...
             </Text>
           </View>
+        ) : fetchError && messages.length === 0 ? (
+          <View style={styles.errorWrap}>
+            <ErrorState
+              title="Unable to Load Conversation"
+              message={fetchError}
+              onRetry={isValidContact ? () => fetchConversation(false) : undefined}
+            />
+          </View>
+        ) : messages.length === 0 ? (
+          <View style={styles.emptyChatWrap}>
+            <View style={styles.emptyChat}>
+              <Ionicons name="chatbubble-ellipses-outline" size={44} color={colors.textMuted} />
+              <Text style={[styles.emptyChatTitle, { color: colors.textPrimary }]}>
+                No messages yet
+              </Text>
+              <Text style={[styles.emptyChatSubtitle, { color: colors.textMuted }]}>
+                Say hello to {contactName}! Ask your doubts or discuss assignments directly.
+              </Text>
+            </View>
+          </View>
         ) : (
-          <FlatList
-            ref={flatListRef}
-            data={messages}
-            inverted
-            keyExtractor={(item) => String(item.id)}
-            renderItem={renderMessageItem}
-            style={styles.messagesList}
-            contentContainerStyle={[
-              styles.messagesListContent,
-              messages.length === 0 && styles.messagesListContentEmpty,
-            ]}
-            keyboardDismissMode="on-drag"
-            keyboardShouldPersistTaps="handled"
-            onEndReached={handleLoadMore}
-            onEndReachedThreshold={0.2}
-            ListFooterComponent={
-              loadingMore ? (
-                <View style={styles.loadingMoreContainer}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                </View>
-              ) : null
-            }
-            ListEmptyComponent={
-              <View style={styles.emptyChat}>
-                <Ionicons name="chatbubble-ellipses-outline" size={44} color={colors.textMuted} />
-                <Text style={[styles.emptyChatTitle, { color: colors.textPrimary }]}>
-                  No messages yet
-                </Text>
-                <Text style={[styles.emptyChatSubtitle, { color: colors.textMuted }]}>
-                  Say hello to {contactName}! Ask your doubts or discuss assignments directly.
-                </Text>
-              </View>
-            }
+          <View style={styles.listWrapper}>
+            <FlatList
+              ref={flatListRef}
+              data={messages}
+              inverted
+              keyExtractor={(item) => String(item.id)}
+              renderItem={renderMessageItem}
+              style={styles.messagesList}
+              contentContainerStyle={styles.messagesListContent}
+              showsVerticalScrollIndicator={true}
+              indicatorStyle={isDark ? "white" : "black"}
+              scrollIndicatorInsets={{ right: 1 }}
+              onScroll={handleListScroll}
+              scrollEventThrottle={16}
+              keyboardDismissMode="on-drag"
+              keyboardShouldPersistTaps="handled"
+              onEndReached={handleLoadMore}
+              onEndReachedThreshold={0.2}
+              ListFooterComponent={
+                loadingMore ? (
+                  <View style={styles.loadingMoreContainer}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                  </View>
+                ) : null
+              }
+            />
+
+            {showScrollToBottom && (
+              <TouchableOpacity
+                style={[
+                  styles.scrollToBottomBtn,
+                  {
+                    backgroundColor: composerSurfaceBg,
+                    borderColor: isDark ? colors.border : "rgba(15, 23, 42, 0.1)",
+                    shadowOpacity: isDark ? 0.35 : 0.14,
+                  },
+                ]}
+                onPress={handleScrollToBottom}
+                activeOpacity={0.85}
+                accessibilityLabel="Scroll to bottom"
+              >
+                {newMessagesBelow > 0 && (
+                  <View style={[styles.scrollBadge, { backgroundColor: colors.primary }]}>
+                    <Text style={styles.scrollBadgeText}>
+                      {newMessagesBelow > 99 ? "99+" : newMessagesBelow}
+                    </Text>
+                  </View>
+                )}
+                <Ionicons name="chevron-down" size={20} color={colors.textPrimary} />
+              </TouchableOpacity>
+            )}
+          </View>
+        )}
+
+        {isValidContact && (
+          <ChatComposer
+            inputText={inputText}
+            selectedAttachment={selectedAttachment}
+            isBusySending={isBusySending}
+            onChangeText={handleInputChange}
+            onSend={handleSendMessage}
+            onOpenAttachMenu={handleOpenAttachMenu}
+            onRemoveAttachment={handleRemoveAttachment}
           />
         )}
+        <KeyboardSpacer minHeight={bottomInset} extraPadding={8} />
+      </View>
 
-        {/* Selected Attachment Preview Bar */}
-        {selectedAttachment && (
-          <View
-            style={[
-              styles.attachmentPreviewBar,
-              {
-                backgroundColor: colors.surface,
-                borderColor: isDark ? colors.border : "rgba(0, 0, 0, 0.08)",
-                shadowColor: "#000000",
-                shadowOpacity: isDark ? 0.2 : 0.06,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.previewIconWrap,
-                { backgroundColor: isDark ? colors.surfaceSubtle : "#EFF6FF" },
-              ]}
-            >
-              <Ionicons
-                name={selectedAttachment.type.startsWith("image/") ? "image" : "document-text"}
-                size={18}
-                color={colors.primary}
-              />
-            </View>
-            <View style={styles.previewInfo}>
-              <Text
-                style={[styles.previewName, { color: colors.textPrimary }]}
-                numberOfLines={1}
-              >
-                {selectedAttachment.name}
-              </Text>
-              {selectedAttachment.size ? (
-                <Text style={[styles.previewSize, { color: colors.textMuted }]}>
-                  {(selectedAttachment.size / 1024).toFixed(0)} KB
-                </Text>
-              ) : null}
-            </View>
-            <TouchableOpacity
-              onPress={() => setSelectedAttachment(null)}
-              style={styles.removeAttachBtn}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <Ionicons name="close-circle" size={20} color={colors.textMuted} />
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {/* Floating Bottom Input Area */}
-        <View
-          style={[
-            styles.inputContainer,
-            {
-              paddingBottom: isKeyboardVisible ? 8 : Math.max(insets.bottom, 10),
-            },
-          ]}
-        >
-          <View
-            style={[
-              styles.inputWrapper,
-              {
-                backgroundColor: colors.surface,
-                borderColor: isDark ? colors.border : "rgba(0, 0, 0, 0.07)",
-                shadowOpacity: isDark ? 0.15 : 0.04,
-              },
-            ]}
-          >
-            <TouchableOpacity
-              style={styles.attachIconButton}
-              onPress={() => setShowAttachMenu(true)}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              disabled={sending || uploadingAttachment}
-              activeOpacity={0.7}
-            >
-              <Ionicons
-                name="add-circle"
-                size={26}
-                color={colors.primary}
-              />
-            </TouchableOpacity>
-
-            <TextInput
-              style={[
-                styles.textInput,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-              placeholder={
-                selectedAttachment
-                  ? "Add a caption..."
-                  : "Type a message..."
-              }
-              placeholderTextColor={colors.textMuted}
-              value={inputText}
-              onChangeText={handleInputChange}
-              multiline
-              maxLength={1000}
-              textAlignVertical="center"
-            />
-          </View>
-
-          <TouchableOpacity
-            style={[
-              styles.sendButton,
-              {
-                backgroundColor:
-                  inputText.trim().length > 0 || selectedAttachment
-                    ? colors.primary
-                    : isDark
-                    ? colors.surfaceSubtle
-                    : "#E2E8F0",
-                shadowColor:
-                  inputText.trim().length > 0 || selectedAttachment ? colors.primary : "#000000",
-                shadowOpacity:
-                  inputText.trim().length > 0 || selectedAttachment ? 0.18 : 0.04,
-              },
-            ]}
-            onPress={handleSendMessage}
-            disabled={
-              (inputText.trim().length === 0 && !selectedAttachment) ||
-              sending ||
-              uploadingAttachment
-            }
-            activeOpacity={0.8}
-          >
-            {sending || uploadingAttachment ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <Ionicons
-                name="send"
-                size={18}
-                color={
-                  inputText.trim().length > 0 || selectedAttachment
-                    ? "#FFFFFF"
-                    : colors.textMuted
-                }
-                style={{ marginLeft: 2 }}
-              />
-            )}
-          </TouchableOpacity>
-        </View>
-      </KeyboardAvoidingView>
-
-      {/* Attachment Options Action Sheet Modal */}
-      <Modal
+      <ChatAttachmentSheet
         visible={showAttachMenu}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowAttachMenu(false)}
-      >
-        <TouchableOpacity
-          style={styles.modalOverlay}
-          activeOpacity={1}
-          onPress={() => setShowAttachMenu(false)}
-        >
-          <View
-            style={[
-              styles.attachSheet,
-              {
-                backgroundColor: colors.surface,
-                borderTopColor: colors.border,
-                paddingBottom: Math.max(insets.bottom, 18),
-              },
-            ]}
-          >
-            <View style={styles.attachHandle} />
-            <Text style={[styles.attachSheetTitle, { color: colors.textPrimary }]}>
-              Share Attachment
-            </Text>
-            <View style={styles.attachOptionsRow}>
-              <TouchableOpacity
-                style={styles.attachOption}
-                onPress={handlePickImage}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.attachOptionIcon, { backgroundColor: "#EFF6FF" }]}>
-                  <Ionicons name="image" size={24} color="#3B82F6" />
-                </View>
-                <Text style={[styles.attachOptionText, { color: colors.textPrimary }]}>
-                  Gallery
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.attachOption}
-                onPress={handleTakePhoto}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.attachOptionIcon, { backgroundColor: "#F0FDF4" }]}>
-                  <Ionicons name="camera" size={24} color="#10B981" />
-                </View>
-                <Text style={[styles.attachOptionText, { color: colors.textPrimary }]}>
-                  Camera
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.attachOption}
-                onPress={handlePickDocument}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.attachOptionIcon, { backgroundColor: "#FDF2F8" }]}>
-                  <Ionicons name="document-text" size={24} color="#EC4899" />
-                </View>
-                <Text style={[styles.attachOptionText, { color: colors.textPrimary }]}>
-                  Document
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* Fullscreen Image Preview Modal */}
-      <Modal
-        visible={previewImage !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setPreviewImage(null)}
-      >
-        <View style={styles.fullscreenBackdrop}>
-          <View style={[styles.fullscreenHeader, { top: insets.top + 10 }]}>
-            <TouchableOpacity
-              style={styles.previewActionBtn}
-              onPress={() => setPreviewImage(null)}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            >
-              <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
-            </TouchableOpacity>
-
-            <View style={styles.fullscreenTitleWrap}>
-              <Text style={styles.fullscreenTitle} numberOfLines={1}>
-                {contactName}
-              </Text>
-            </View>
-
-            <View style={styles.fullscreenActions}>
-              <TouchableOpacity
-                style={styles.previewActionBtn}
-                onPress={() => previewImage && openImageInGallery(previewImage)}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              >
-                <Ionicons name="images-outline" size={22} color="#FFFFFF" />
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.previewActionBtn}
-                onPress={() => previewImage && handleDownloadAttachment(previewImage, previewImage.split("/").pop() || "photo.jpg")}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                disabled={Boolean(previewImage && downloadingUrl === previewImage)}
-              >
-                {previewImage && downloadingUrl === previewImage ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : previewImage && downloadedFiles[previewImage] ? (
-                  <Ionicons name="checkmark-circle" size={22} color="#10B981" />
-                ) : (
-                  <Ionicons name="download-outline" size={22} color="#FFFFFF" />
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          {previewImage && (
-            <Image
-              source={{ uri: previewImage }}
-              style={styles.fullscreenImage}
-              resizeMode="contain"
-            />
-          )}
-        </View>
-      </Modal>
+        onClose={() => setShowAttachMenu(false)}
+        onPickImage={handlePickImage}
+        onTakePhoto={handleTakePhoto}
+        onPickDocument={handlePickDocument}
+      />
     </View>
   );
 }
@@ -1400,7 +1518,6 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: "#CBD5E1",
   },
   headerOnlineBadge: {
     position: "absolute",
@@ -1411,13 +1528,27 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     backgroundColor: "#10B981",
     borderWidth: 2,
-    borderColor: "#FFFFFF",
   },
   headerInfo: {
     flex: 1,
   },
+  headerTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   headerTitle: {
     fontSize: 16,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  headerRoleBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  headerRoleBadgeText: {
+    fontSize: 10,
     fontWeight: "700",
   },
   headerSubtitle: {
@@ -1434,111 +1565,67 @@ const styles = StyleSheet.create({
     marginTop: 10,
     fontSize: 13,
   },
+  errorWrap: {
+    flex: 1,
+    justifyContent: "center",
+    paddingHorizontal: 20,
+  },
+  listWrapper: {
+    flex: 1,
+    position: "relative",
+  },
+  messagesList: {
+    flex: 1,
+  },
   messagesListContent: {
     paddingHorizontal: 16,
     paddingVertical: 14,
   },
-  messagesListContentEmpty: {
-    flexGrow: 1,
+  scrollToBottomBtn: {
+    position: "absolute",
+    right: 14,
+    bottom: 12,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     justifyContent: "center",
+    alignItems: "center",
+    borderWidth: 1,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 4,
+    elevation: 4,
+  },
+  scrollBadge: {
+    position: "absolute",
+    top: -7,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  scrollBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  emptyChatWrap: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
   },
   loadingMoreContainer: {
     paddingVertical: 12,
     alignItems: "center",
     justifyContent: "center",
   },
-  messageItemContainer: {
-    width: "100%",
-  },
-  messageRow: {
-    marginVertical: 4,
-    flexDirection: "row",
-    maxWidth: "82%",
-  },
-  outgoingRow: {
-    alignSelf: "flex-end",
-    justifyContent: "flex-end",
-  },
-  incomingRow: {
-    alignSelf: "flex-start",
-    justifyContent: "flex-start",
-  },
-  bubble: {
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 18,
-  },
-  outgoingBubble: {
-    borderBottomRightRadius: 4,
-  },
-  incomingBubble: {
-    borderBottomLeftRadius: 4,
-    borderWidth: 1,
-  },
-  attachmentImageWrapper: {
-    width: 220,
-    height: 160,
-    borderRadius: 12,
-    overflow: "hidden",
-    marginBottom: 4,
-    backgroundColor: "rgba(0, 0, 0, 0.05)",
-  },
-  attachmentImage: {
-    width: "100%",
-    height: "100%",
-  },
-  docAttachment: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-    minWidth: 200,
-    maxWidth: 250,
-    gap: 10,
-    marginBottom: 4,
-  },
-  docIconWrapper: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  docInfo: {
-    flex: 1,
-    overflow: "hidden",
-  },
-  docName: {
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  docAction: {
-    fontSize: 11,
-    marginTop: 2,
-  },
-  messageText: {
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  bubbleFooter: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    marginTop: 4,
-    gap: 4,
-  },
-  bubbleTime: {
-    fontSize: 10,
-  },
-  checkIconWrapper: {
-    marginLeft: 2,
-  },
   emptyChat: {
     justifyContent: "center",
     alignItems: "center",
     padding: 30,
-    transform: [{ scaleY: -1 }],
   },
   emptyChatTitle: {
     fontSize: 17,
@@ -1551,188 +1638,7 @@ const styles = StyleSheet.create({
     marginTop: 6,
     lineHeight: 18,
   },
-  messagesList: {
-    flex: 1,
-  },
   keyboardContainer: {
     flex: 1,
-  },
-  attachmentPreviewBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginHorizontal: 12,
-    marginBottom: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 14,
-    borderWidth: 1,
-    shadowOffset: { width: 0, height: 1 },
-    shadowRadius: 2,
-    elevation: 2,
-    gap: 10,
-  },
-  previewIconWrap: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  previewInfo: {
-    flex: 1,
-  },
-  previewName: {
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  previewSize: {
-    fontSize: 11,
-    marginTop: 2,
-  },
-  removeAttachBtn: {
-    padding: 4,
-  },
-  inputContainer: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    backgroundColor: "transparent",
-  },
-  inputWrapper: {
-    flex: 1,
-    marginRight: 8,
-    borderRadius: 24,
-    borderWidth: 1,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 1 },
-    shadowRadius: 2,
-    elevation: 1,
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  attachIconButton: {
-    paddingLeft: 10,
-    paddingRight: 4,
-    paddingVertical: 8,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  textInput: {
-    flex: 1,
-    minHeight: 44,
-    maxHeight: 110,
-    paddingLeft: 4,
-    paddingRight: 14,
-    paddingTop: Platform.OS === "ios" ? 12 : 9,
-    paddingBottom: Platform.OS === "ios" ? 12 : 9,
-    fontSize: 15,
-    lineHeight: 20,
-    textAlignVertical: "center",
-  },
-  sendButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    justifyContent: "center",
-    alignItems: "center",
-    shadowOffset: { width: 0, height: 1 },
-    shadowRadius: 2,
-    elevation: 1,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.45)",
-    justifyContent: "flex-end",
-  },
-  attachSheet: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    borderTopWidth: 1,
-    paddingHorizontal: 20,
-    paddingTop: 12,
-  },
-  attachHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: "#CBD5E1",
-    alignSelf: "center",
-    marginBottom: 16,
-  },
-  attachSheetTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginBottom: 20,
-    textAlign: "center",
-  },
-  attachOptionsRow: {
-    flexDirection: "row",
-    justifyContent: "space-around",
-    paddingBottom: 12,
-  },
-  attachOption: {
-    alignItems: "center",
-    gap: 8,
-    minWidth: 80,
-  },
-  attachOptionIcon: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  attachOptionText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  fullscreenBackdrop: {
-    flex: 1,
-    backgroundColor: "#000000",
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  fullscreenHeader: {
-    position: "absolute",
-    left: 14,
-    right: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    zIndex: 10,
-  },
-  fullscreenTitleWrap: {
-    flex: 1,
-    marginHorizontal: 12,
-  },
-  fullscreenTitle: {
-    color: "#FFFFFF",
-    fontSize: 16,
-    fontWeight: "600",
-  },
-  fullscreenActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  previewActionBtn: {
-    padding: 8,
-    backgroundColor: "rgba(0, 0, 0, 0.6)",
-    borderRadius: 20,
-    minWidth: 40,
-    minHeight: 40,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  docDownloadBtn: {
-    padding: 4,
-    marginLeft: 6,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  fullscreenImage: {
-    width: "100%",
-    height: "100%",
   },
 });

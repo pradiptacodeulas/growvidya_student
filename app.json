@@ -16,7 +16,9 @@
       "supportsTablet": true,
       "bundleIdentifier": "in.growvidya.student",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCameraUsageDescription": "Allow Growvidya Student to access the camera to capture handwritten assignment answers and chat photos.",
+        "NSPhotoLibraryUsageDescription": "Allow Growvidya Student to access your photo library to upload profile pictures, assignment answers, and chat attachments."
       }
     },
     "android": {
@@ -36,7 +38,7 @@
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
-      "softwareKeyboardLayoutMode": "pan"
+      "softwareKeyboardLayoutMode": "resize"
     },
     "web": {
       "output": "static",
@@ -58,6 +60,13 @@
         {
           "icon": "./assets/images/notification_icon.png",
           "color": "#4F46E5"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Growvidya Student to access your photos to upload profile pictures, assignment answers, and chat attachments.",
+          "cameraPermission": "Allow Growvidya Student to access your camera to capture assignment photos and chat attachments."
         }
       ],
       "@react-native-firebase/app",

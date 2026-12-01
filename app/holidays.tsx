@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   StyleSheet,
   Text,
@@ -7,70 +7,47 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   RefreshControl,
-  TextInput,
-  Modal,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
+import { useFocusEffect } from "expo-router";
 import { useTheme } from "../context/ThemeContext";
 import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
-import { HolidayItem } from "../services/dashboardService";
+import { ScreenHeader } from "../components/common/ScreenHeader";
+import {
+  EmptyState,
+  ErrorState,
+  InlineErrorBanner,
+  LoadingState,
+} from "../components/common/StateView";
+import { FilterRowConfig, SearchFilterBar } from "../components/common/SearchFilterBar";
+import {
+  HolidayCard,
+  NormalizedHoliday,
+  TimelineStatus,
+} from "../components/holidays/HolidayCard";
+import {
+  CalendarCell,
+  HolidayCalendarView,
+} from "../components/holidays/HolidayCalendarView";
+import { HolidayDetailModal } from "../components/holidays/HolidayDetailModal";
+import { MonthYearPickerModal } from "../components/common/MonthYearPickerModal";
+import {
+  FULL_MONTHS,
+  ParsedLocalDate,
+  SHORT_MONTHS,
+  formatDisplayDate,
+  formatYmd,
+  parseSafeLocalDate,
+} from "../utils/dateUtils";
+import { stripHtml } from "../utils/htmlUtils";
+
+const MIN_HOLIDAY_YEAR = 2020;
+const MAX_EXPANDED_MONTHS = 60;
 
 type ViewMode = "calendar" | "list";
-type TimelineStatus = "ongoing" | "upcoming" | "completed";
-type StatusFilter = "all" | TimelineStatus;
-
-interface ParsedDateInfo {
-  date: Date;
-  ymd: string;
-  year: number;
-  month: number;
-  day: number;
-}
-
-interface NormalizedHoliday extends HolidayItem {
-  fromParsed: ParsedDateInfo | null;
-  toParsed: ParsedDateInfo | null;
-  fromYmd: string;
-  toYmd: string;
-  fromDisplay: string;
-  toDisplay: string;
-  durationDays: number;
-  timelineStatus: TimelineStatus;
-  cleanDetails: string;
-}
-
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-];
-const SHORT_MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
+type StatusFilter = "all" | "upcoming" | "ongoing" | "completed";
 
 const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
   { key: "all", label: "All Status" },
@@ -79,108 +56,98 @@ const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
   { key: "completed", label: "Completed" },
 ];
 
-const formatYmd = (dateObj: Date): string => {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const d = String(dateObj.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-};
+/**
+ * Expand all (year, monthIndex) pairs covered by [from, to], hard-capped to
+ * prevent JS freezes on corrupted date ranges (e.g., year 9999).
+ */
+const expandHolidayMonths = (
+  from: ParsedLocalDate,
+  to: ParsedLocalDate
+): { year: number; monthIndex: number }[] => {
+  const result: { year: number; monthIndex: number }[] = [];
+  let y = from.year;
+  let m = from.monthIndex;
+  const endY = to.year;
+  const endM = to.monthIndex;
 
-const parseLocalDate = (raw?: string | null): ParsedDateInfo | null => {
-  if (!raw) return null;
-  const str = String(raw).trim();
-  if (!str) return null;
-
-  const isoMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (isoMatch) {
-    const y = Number(isoMatch[1]);
-    const m = Number(isoMatch[2]);
-    const d = Number(isoMatch[3]);
-    const dt = new Date(y, m - 1, d);
-    if (!Number.isNaN(dt.getTime())) {
-      return { date: dt, ymd: formatYmd(dt), year: y, month: m - 1, day: d };
+  while ((y < endY || (y === endY && m <= endM)) && result.length < MAX_EXPANDED_MONTHS) {
+    result.push({ year: y, monthIndex: m });
+    m += 1;
+    if (m > 11) {
+      m = 0;
+      y += 1;
     }
   }
-
-  const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (slashMatch) {
-    const d = Number(slashMatch[1]);
-    const m = Number(slashMatch[2]);
-    const y = Number(slashMatch[3]);
-    const dt = new Date(y, m - 1, d);
-    if (!Number.isNaN(dt.getTime())) {
-      return { date: dt, ymd: formatYmd(dt), year: y, month: m - 1, day: d };
-    }
-  }
-
-  const parsed = new Date(str.replace(" ", "T"));
-  if (!Number.isNaN(parsed.getTime())) {
-    const localDt = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-    return {
-      date: localDt,
-      ymd: formatYmd(localDt),
-      year: localDt.getFullYear(),
-      month: localDt.getMonth(),
-      day: localDt.getDate(),
-    };
-  }
-  return null;
-};
-
-const formatDisplayDate = (parsed: ParsedDateInfo | null): string => {
-  if (!parsed) return "—";
-  const dd = String(parsed.day).padStart(2, "0");
-  return `${dd} ${SHORT_MONTHS[parsed.month]} ${parsed.year}`;
-};
-
-const stripHtmlTags = (htmlStr?: string | null): string => {
-  if (!htmlStr) return "";
-  return String(htmlStr)
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return result;
 };
 
 export default function HolidaysScreen() {
   const { colors, isDark } = useTheme();
-  const { apiHolidays, loadingHolidays, fetchHolidays } = useApp();
+  const { apiHolidays, loadingHolidays, holidaysError, fetchHolidays } = useApp();
   const { token } = useAuth();
 
-  // Default / First view is Calendar View, Second view is List View
   const [viewMode, setViewMode] = useState<ViewMode>("calendar");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [yearFilter, setYearFilter] = useState<string>("all");
+  const [monthFilter, setMonthFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedDateYmd, setSelectedDateYmd] = useState<string | null>(null);
   const [selectedHoliday, setSelectedHoliday] = useState<NormalizedHoliday | null>(null);
+  const [todayYmd, setTodayYmd] = useState<string>(() => formatYmd(new Date()));
+  const [refreshing, setRefreshing] = useState(false);
 
   const [calendarCursor, setCalendarCursor] = useState(() => {
     const now = new Date();
-    return { year: now.getFullYear(), month: now.getMonth() };
+    return { year: now.getFullYear(), monthIndex: now.getMonth() };
   });
+  const [pickerVisible, setPickerVisible] = useState(false);
+  const [pickerYear, setPickerYear] = useState(() => new Date().getFullYear());
+
+  const isMountedRef = useRef(true);
+  const loadingHolidaysRef = useRef(loadingHolidays);
+  loadingHolidaysRef.current = loadingHolidays;
 
   useEffect(() => {
-    if (token) {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (token && !loadingHolidaysRef.current) {
       fetchHolidays();
     }
   }, [token, fetchHolidays]);
 
-  const todayYmd = useMemo(() => formatYmd(new Date()), []);
+  useFocusEffect(
+    useCallback(() => {
+      const freshYmd = formatYmd(new Date());
+      setTodayYmd((prev) => (prev === freshYmd ? prev : freshYmd));
+    }, [])
+  );
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    setTodayYmd(formatYmd(new Date()));
+    try {
+      await fetchHolidays();
+    } finally {
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
+    }
+  }, [fetchHolidays]);
+
+  const handleRetry = useCallback(() => {
+    setTodayYmd(formatYmd(new Date()));
+    fetchHolidays();
+  }, [fetchHolidays]);
 
   const normalizedHolidays = useMemo<NormalizedHoliday[]>(() => {
     const list = apiHolidays.map((h) => {
-      const startParsed = parseLocalDate(h.from_date);
-      const endParsed = parseLocalDate(h.to_date) || startParsed;
+      const startParsed = parseSafeLocalDate(h.from_ymd || h.from_date);
+      const endParsed = parseSafeLocalDate(h.to_ymd || h.to_date) || startParsed;
 
       const effectiveStart = startParsed;
       const effectiveEnd =
@@ -188,12 +155,12 @@ export default function HolidaysScreen() {
 
       let durationDays = 0;
       if (effectiveStart && effectiveEnd) {
-        const utc1 = Date.UTC(effectiveStart.year, effectiveStart.month, effectiveStart.day);
-        const utc2 = Date.UTC(effectiveEnd.year, effectiveEnd.month, effectiveEnd.day);
+        const utc1 = Date.UTC(effectiveStart.year, effectiveStart.monthIndex, effectiveStart.day);
+        const utc2 = Date.UTC(effectiveEnd.year, effectiveEnd.monthIndex, effectiveEnd.day);
         durationDays = Math.max(1, Math.round((utc2 - utc1) / 86400000) + 1);
       }
 
-      let timelineStatus: TimelineStatus = "completed";
+      let timelineStatus: TimelineStatus = "neutral";
       if (effectiveStart && effectiveEnd) {
         if (todayYmd >= effectiveStart.ymd && todayYmd <= effectiveEnd.ymd) {
           timelineStatus = "ongoing";
@@ -210,11 +177,11 @@ export default function HolidaysScreen() {
         toParsed: effectiveEnd,
         fromYmd: effectiveStart ? effectiveStart.ymd : "",
         toYmd: effectiveEnd ? effectiveEnd.ymd : "",
-        fromDisplay: formatDisplayDate(effectiveStart),
-        toDisplay: formatDisplayDate(effectiveEnd),
+        fromDisplay: formatDisplayDate(effectiveStart, "—"),
+        toDisplay: formatDisplayDate(effectiveEnd, "—"),
         durationDays,
         timelineStatus,
-        cleanDetails: stripHtmlTags(h.details),
+        cleanDetails: stripHtml(h.details),
       };
     });
 
@@ -230,25 +197,34 @@ export default function HolidaysScreen() {
     return Array.from(set).sort((a, b) => b - a);
   }, [normalizedHolidays]);
 
-  const summaryStats = useMemo<{
-    totalHolidays: number;
-    totalDays: number;
-    upcomingCount: number;
-    ongoingCount: number;
-    nextHoliday: NormalizedHoliday | null;
-  }>(() => {
+  const yearFilteredHolidays = useMemo(() => {
+    return normalizedHolidays.filter((h) => {
+      if (yearFilter !== "all") {
+        const targetYear = Number(yearFilter);
+        const startYear = h.fromParsed?.year;
+        const endYear = h.toParsed?.year;
+        if (!startYear || !endYear || targetYear < startYear || targetYear > endYear) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [normalizedHolidays, yearFilter]);
+
+  const summaryStats = useMemo(() => {
     let totalDays = 0;
     let upcomingCount = 0;
     let ongoingCount = 0;
     let nextHoliday: NormalizedHoliday | null = null;
 
-    normalizedHolidays.forEach((h) => {
+    yearFilteredHolidays.forEach((h) => {
       totalDays += h.durationDays;
       if (h.timelineStatus === "ongoing") {
         ongoingCount += 1;
         if (
           !nextHoliday ||
-          (nextHoliday.timelineStatus !== "ongoing" && h.fromYmd < nextHoliday.fromYmd)
+          nextHoliday.timelineStatus !== "ongoing" ||
+          h.fromYmd < nextHoliday.fromYmd
         ) {
           nextHoliday = h;
         }
@@ -264,27 +240,45 @@ export default function HolidaysScreen() {
     });
 
     return {
-      totalHolidays: normalizedHolidays.length,
+      totalHolidays: yearFilteredHolidays.length,
       totalDays,
       upcomingCount,
       ongoingCount,
-      nextHoliday,
+      nextHoliday: nextHoliday as NormalizedHoliday | null,
     };
-  }, [normalizedHolidays]);
+  }, [yearFilteredHolidays]);
+
+  const availableMonths = useMemo<number[]>(() => {
+    const set = new Set<number>();
+    const targetYear = yearFilter !== "all" ? Number(yearFilter) : null;
+    yearFilteredHolidays.forEach((h) => {
+      if (!h.fromParsed || !h.toParsed) return;
+      const spanned = expandHolidayMonths(h.fromParsed, h.toParsed);
+      for (const entry of spanned) {
+        if (targetYear === null || entry.year === targetYear) {
+          set.add(entry.monthIndex);
+        }
+      }
+    });
+    return Array.from(set).sort((a, b) => a - b);
+  }, [yearFilteredHolidays, yearFilter]);
 
   const filteredHolidays = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    return normalizedHolidays.filter((h) => {
-      if (yearFilter !== "all") {
-        const targetYear = Number(yearFilter);
-        const startYear = h.fromParsed?.year;
-        const endYear = h.toParsed?.year;
-        if (!startYear || !endYear || targetYear < startYear || targetYear > endYear) {
-          return false;
-        }
-      }
-
+    return yearFilteredHolidays.filter((h) => {
       if (viewMode === "list") {
+        if (monthFilter !== "all") {
+          const targetMonth = Number(monthFilter);
+          if (!h.fromParsed || !h.toParsed) return false;
+          const targetYear = yearFilter !== "all" ? Number(yearFilter) : null;
+          const spanned = expandHolidayMonths(h.fromParsed, h.toParsed);
+          const matchesMonth = spanned.some(
+            (entry) =>
+              entry.monthIndex === targetMonth &&
+              (targetYear === null || entry.year === targetYear)
+          );
+          if (!matchesMonth) return false;
+        }
         if (statusFilter !== "all" && h.timelineStatus !== statusFilter) {
           return false;
         }
@@ -297,28 +291,23 @@ export default function HolidaysScreen() {
           }
         }
       }
-
       return true;
     });
-  }, [normalizedHolidays, yearFilter, viewMode, statusFilter, searchQuery]);
+  }, [yearFilteredHolidays, yearFilter, monthFilter, viewMode, statusFilter, searchQuery]);
 
-  // Holidays overlapping currently viewed calendar month
   const currentMonthHolidays = useMemo(() => {
-    const monthStartYmd = formatYmd(new Date(calendarCursor.year, calendarCursor.month, 1));
-    const monthEndYmd = formatYmd(new Date(calendarCursor.year, calendarCursor.month + 1, 0));
-
+    const monthStartYmd = formatYmd(new Date(calendarCursor.year, calendarCursor.monthIndex, 1));
+    const monthEndYmd = formatYmd(new Date(calendarCursor.year, calendarCursor.monthIndex + 1, 0));
     return filteredHolidays.filter(
       (h) => h.fromYmd && h.toYmd && h.toYmd >= monthStartYmd && h.fromYmd <= monthEndYmd
     );
   }, [filteredHolidays, calendarCursor]);
 
-  // Map each YYYY-MM-DD in current month to overlapping holidays
   const dayHolidaysMap = useMemo(() => {
     const map = new Map<string, NormalizedHoliday[]>();
-    const daysInMonth = new Date(calendarCursor.year, calendarCursor.month + 1, 0).getDate();
-
+    const daysInMonth = new Date(calendarCursor.year, calendarCursor.monthIndex + 1, 0).getDate();
     for (let d = 1; d <= daysInMonth; d++) {
-      const ymd = formatYmd(new Date(calendarCursor.year, calendarCursor.month, d));
+      const ymd = formatYmd(new Date(calendarCursor.year, calendarCursor.monthIndex, d));
       const matches = currentMonthHolidays.filter((h) => ymd >= h.fromYmd && ymd <= h.toYmd);
       if (matches.length > 0) {
         map.set(ymd, matches);
@@ -327,24 +316,23 @@ export default function HolidaysScreen() {
     return map;
   }, [currentMonthHolidays, calendarCursor]);
 
-  // Build calendar cells (leading blanks + actual days + trailing blanks to complete rows of 7)
-  const calendarWeeks = useMemo(() => {
-    const firstDayWeekday = new Date(calendarCursor.year, calendarCursor.month, 1).getDay();
-    const daysInMonth = new Date(calendarCursor.year, calendarCursor.month + 1, 0).getDate();
+  const calendarWeeks = useMemo<CalendarCell[][]>(() => {
+    const firstDayWeekday = new Date(calendarCursor.year, calendarCursor.monthIndex, 1).getDay();
+    const daysInMonth = new Date(calendarCursor.year, calendarCursor.monthIndex + 1, 0).getDate();
 
-    const cells: { day: number | null; ymd: string }[] = [];
+    const cells: CalendarCell[] = [];
     for (let i = 0; i < firstDayWeekday; i++) {
       cells.push({ day: null, ymd: `pad-start-${i}` });
     }
     for (let d = 1; d <= daysInMonth; d++) {
-      const ymd = formatYmd(new Date(calendarCursor.year, calendarCursor.month, d));
+      const ymd = formatYmd(new Date(calendarCursor.year, calendarCursor.monthIndex, d));
       cells.push({ day: d, ymd });
     }
     while (cells.length % 7 !== 0) {
       cells.push({ day: null, ymd: `pad-end-${cells.length}` });
     }
 
-    const weeks: { day: number | null; ymd: string }[][] = [];
+    const weeks: CalendarCell[][] = [];
     for (let i = 0; i < cells.length; i += 7) {
       weeks.push(cells.slice(i, i + 7));
     }
@@ -358,65 +346,77 @@ export default function HolidaysScreen() {
     );
   }, [currentMonthHolidays, selectedDateYmd]);
 
-  const getStatusMeta = (status: TimelineStatus) => {
-    if (status === "ongoing") {
-      return {
-        label: "Ongoing",
-        icon: "checkmark-circle" as const,
-        color: "#10B981",
-        bg: isDark ? "#064E3B" : "#ECFDF5",
-      };
-    }
-    if (status === "upcoming") {
-      return {
-        label: "Upcoming",
-        icon: "time-outline" as const,
-        color: "#0284C7",
-        bg: isDark ? "#0C4A6E" : "#E0F2FE",
-      };
-    }
-    return {
-      label: "Completed",
-      icon: "checkmark-done-outline" as const,
-      color: isDark ? "#9CA3AF" : "#64748B",
-      bg: isDark ? "#1F2937" : "#F1F5F9",
-    };
-  };
+  const currentYear = Number(todayYmd.slice(0, 4)) || new Date().getFullYear();
+  const maxHolidayYear = useMemo(
+    () => Math.max(currentYear + 1, ...availableYears),
+    [currentYear, availableYears]
+  );
 
-  const getAccentColor = (h: NormalizedHoliday) => {
-    if (h.timelineStatus === "ongoing") return "#10B981";
-    if (h.durationDays > 1) return "#4F46E5";
-    return "#EF4444";
-  };
+  const canPrevMonth = !(
+    calendarCursor.year < MIN_HOLIDAY_YEAR ||
+    (calendarCursor.year === MIN_HOLIDAY_YEAR && calendarCursor.monthIndex === 0)
+  );
+  const canNextMonth = !(
+    calendarCursor.year > maxHolidayYear ||
+    (calendarCursor.year === maxHolidayYear && calendarCursor.monthIndex === 11)
+  );
 
   const handlePrevMonth = () => {
+    if (!canPrevMonth) return;
     setSelectedDateYmd(null);
-    setCalendarCursor((prev) => {
-      if (prev.month === 0) {
-        return { year: prev.year - 1, month: 11 };
-      }
-      return { year: prev.year, month: prev.month - 1 };
-    });
+    const nextCursor =
+      calendarCursor.monthIndex === 0
+        ? { year: calendarCursor.year - 1, monthIndex: 11 }
+        : { year: calendarCursor.year, monthIndex: calendarCursor.monthIndex - 1 };
+    setCalendarCursor(nextCursor);
+    if (yearFilter !== "all" && yearFilter !== String(nextCursor.year)) {
+      setYearFilter("all");
+    }
   };
 
   const handleNextMonth = () => {
+    if (!canNextMonth) return;
     setSelectedDateYmd(null);
-    setCalendarCursor((prev) => {
-      if (prev.month === 11) {
-        return { year: prev.year + 1, month: 0 };
-      }
-      return { year: prev.year, month: prev.month + 1 };
-    });
+    const nextCursor =
+      calendarCursor.monthIndex === 11
+        ? { year: calendarCursor.year + 1, monthIndex: 0 }
+        : { year: calendarCursor.year, monthIndex: calendarCursor.monthIndex + 1 };
+    setCalendarCursor(nextCursor);
+    if (yearFilter !== "all" && yearFilter !== String(nextCursor.year)) {
+      setYearFilter("all");
+    }
   };
 
   const handleGoToday = () => {
     const now = new Date();
+    const yr = now.getFullYear();
+    setTodayYmd(formatYmd(now));
     setSelectedDateYmd(null);
-    setCalendarCursor({ year: now.getFullYear(), month: now.getMonth() });
+    setCalendarCursor({ year: yr, monthIndex: now.getMonth() });
+    if (yearFilter !== "all" && yearFilter !== String(yr)) {
+      setYearFilter("all");
+    }
+  };
+
+  const handleOpenMonthYearPicker = () => {
+    const clampedYear = Math.max(MIN_HOLIDAY_YEAR, Math.min(maxHolidayYear, calendarCursor.year));
+    setPickerYear(clampedYear);
+    setPickerVisible(true);
+  };
+
+  const handleSelectPickerMonth = (monthNum: number) => {
+    const clampedYear = Math.max(MIN_HOLIDAY_YEAR, Math.min(maxHolidayYear, pickerYear));
+    setSelectedDateYmd(null);
+    setCalendarCursor({ year: clampedYear, monthIndex: monthNum - 1 });
+    if (yearFilter !== "all" && yearFilter !== String(clampedYear)) {
+      setYearFilter("all");
+    }
+    setPickerVisible(false);
   };
 
   const handleYearChange = (yr: string) => {
     setYearFilter(yr);
+    setMonthFilter("all");
     setSelectedDateYmd(null);
     if (yr !== "all") {
       setCalendarCursor((prev) => ({ ...prev, year: Number(yr) }));
@@ -430,7 +430,6 @@ export default function HolidaysScreen() {
       return;
     }
     if (matches.length === 1) {
-      setSelectedDateYmd(ymd);
       setSelectedHoliday(matches[0]);
       return;
     }
@@ -439,145 +438,73 @@ export default function HolidaysScreen() {
 
   const hasActiveFilters =
     yearFilter !== "all" ||
-    (viewMode === "list" && (statusFilter !== "all" || searchQuery.trim().length > 0));
+    (viewMode === "list" &&
+      (monthFilter !== "all" || statusFilter !== "all" || searchQuery.trim().length > 0));
 
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     setStatusFilter("all");
     setYearFilter("all");
+    setMonthFilter("all");
     setSearchQuery("");
     setSelectedDateYmd(null);
-  };
+  }, []);
 
-  const renderHolidayCard = (h: NormalizedHoliday, idx: number) => {
-    const statusMeta = getStatusMeta(h.timelineStatus);
-    const accent = getAccentColor(h);
-
-    return (
-      <TouchableOpacity
-        key={h.id || idx}
-        style={[
-          styles.holidayCard,
-          {
-            backgroundColor: colors.cardBg,
-            borderColor: colors.border,
-            borderLeftColor: accent,
-          },
-        ]}
-        onPress={() => setSelectedHoliday(h)}
-        activeOpacity={0.8}
-      >
-        <View style={styles.cardTopRow}>
-          <Text
-            style={[styles.holidayTitle, { color: colors.textPrimary }]}
-            numberOfLines={2}
-          >
-            {h.title || "Untitled Holiday"}
-          </Text>
-          <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
-            <Ionicons name={statusMeta.icon} size={12} color={statusMeta.color} />
-            <Text style={[styles.statusBadgeText, { color: statusMeta.color }]}>
-              {statusMeta.label}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.metaBadgeRow}>
-          <View
-            style={[
-              styles.datePill,
-              { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-            ]}
-          >
-            <Ionicons name="calendar-outline" size={13} color={colors.primary} />
-            <Text style={[styles.datePillText, { color: colors.textSecondary }]}>
-              {h.fromYmd === h.toYmd ? h.fromDisplay : `${h.fromDisplay} → ${h.toDisplay}`}
-            </Text>
-          </View>
-
-          {h.durationDays > 0 && (
-            <View
-              style={[
-                styles.durationPill,
-                {
-                  backgroundColor: h.durationDays > 1 ? colors.primaryLight : colors.surfaceSubtle,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.durationPillText,
-                  { color: h.durationDays > 1 ? colors.primary : colors.textSecondary },
-                ]}
-              >
-                {h.durationDays} {h.durationDays === 1 ? "Day" : "Days"}
-              </Text>
-            </View>
-          )}
-
-          {h.branch_name ? (
-            <View style={[styles.branchPill, { backgroundColor: colors.primaryLight }]}>
-              <Ionicons name="business-outline" size={11} color={colors.primary} />
-              <Text style={[styles.branchPillText, { color: colors.primary }]}>
-                {h.branch_name}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-
-        {h.cleanDetails ? (
-          <Text
-            style={[styles.detailsPreview, { color: colors.textSecondary }]}
-            numberOfLines={2}
-          >
-            {h.cleanDetails}
-          </Text>
-        ) : null}
-      </TouchableOpacity>
-    );
-  };
+  const listFilterRows = useMemo<FilterRowConfig[]>(() => {
+    const rows: FilterRowConfig[] = [];
+    if (availableMonths.length > 0) {
+      rows.push({
+        key: "months",
+        selectedKey: monthFilter,
+        onSelect: setMonthFilter,
+        variant: "solid",
+        options: [
+          { key: "all", label: "All Months" },
+          ...availableMonths.map((mIdx) => ({
+            key: String(mIdx),
+            label: SHORT_MONTHS[mIdx],
+          })),
+        ],
+      });
+    }
+    rows.push({
+      key: "status",
+      selectedKey: statusFilter,
+      onSelect: (key) => setStatusFilter(key as StatusFilter),
+      variant: "outline",
+      options: STATUS_FILTERS,
+      trailingAction: hasActiveFilters
+        ? { label: "Reset", onPress: clearFilters, icon: "close" }
+        : undefined,
+    });
+    return rows;
+  }, [availableMonths, monthFilter, statusFilter, hasActiveFilters, clearFilters]);
 
   return (
     <SafeAreaView
       style={[styles.container, { backgroundColor: colors.background }]}
-      edges={["top", "left", "right"]}
+      edges={["left", "right"]}
     >
-      {/* Top Header Bar */}
-      <View
-        style={[
-          styles.headerBar,
-          { backgroundColor: colors.headerBg, borderBottomColor: colors.border },
-        ]}
-      >
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => router.back()}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <Ionicons name="chevron-back" size={26} color={colors.textPrimary} />
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Holidays</Text>
-          <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
-            Academic vacation & festival calendar
-          </Text>
-        </View>
-        <TouchableOpacity
-          style={[
-            styles.refreshIconBtn,
-            { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-          ]}
-          onPress={() => fetchHolidays()}
-          disabled={loadingHolidays}
-        >
-          {loadingHolidays ? (
-            <ActivityIndicator size="small" color={colors.primary} />
-          ) : (
-            <Ionicons name="refresh-outline" size={18} color={colors.textPrimary} />
-          )}
-        </TouchableOpacity>
-      </View>
+      <ScreenHeader
+        title="Holidays"
+        rightElement={
+          <TouchableOpacity
+            style={[
+              styles.refreshIconBtn,
+              { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+            ]}
+            onPress={handleRetry}
+            disabled={loadingHolidays || refreshing}
+          >
+            {loadingHolidays && !refreshing ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : (
+              <Ionicons name="refresh-outline" size={18} color={colors.textPrimary} />
+            )}
+          </TouchableOpacity>
+        }
+      />
 
-      {/* Segmented View Switcher: 1st Calendar View, 2nd List View */}
+      {/* Segmented View Switcher: Calendar View | Table / List View */}
       <View style={styles.viewToggleSection}>
         <View
           style={[
@@ -639,655 +566,324 @@ export default function HolidaysScreen() {
         </View>
       </View>
 
+      {holidaysError && apiHolidays.length > 0 && (
+        <InlineErrorBanner message={holidaysError} onRetry={handleRetry} />
+      )}
+
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={loadingHolidays}
-            onRefresh={() => fetchHolidays()}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
             colors={[colors.primary]}
             tintColor={colors.primary}
           />
         }
       >
-        {/* Summary Metrics Grid */}
-        {normalizedHolidays.length > 0 && (
-          <View style={styles.statsGrid}>
-            <View
-              style={[
-                styles.statCard,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-            >
-              <View style={[styles.statIconBox, { backgroundColor: colors.primaryLight }]}>
-                <Ionicons name="calendar-outline" size={18} color={colors.primary} />
-              </View>
-              <View style={styles.statTextWrap}>
-                <Text style={[styles.statLabel, { color: colors.textMuted }]}>Total Holidays</Text>
-                <Text style={[styles.statValue, { color: colors.textPrimary }]}>
-                  {summaryStats.totalHolidays}
-                </Text>
-              </View>
-            </View>
-
-            <View
-              style={[
-                styles.statCard,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-            >
-              <View
-                style={[
-                  styles.statIconBox,
-                  { backgroundColor: isDark ? "#7F1D1D" : "#FEE2E2" },
-                ]}
-              >
-                <Ionicons name="sunny-outline" size={18} color="#EF4444" />
-              </View>
-              <View style={styles.statTextWrap}>
-                <Text style={[styles.statLabel, { color: colors.textMuted }]}>Vacation Days</Text>
-                <Text style={[styles.statValue, { color: colors.textPrimary }]}>
-                  {summaryStats.totalDays}
-                </Text>
-              </View>
-            </View>
-
-            <View
-              style={[
-                styles.statCard,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-            >
-              <View
-                style={[
-                  styles.statIconBox,
-                  { backgroundColor: isDark ? "#0C4A6E" : "#E0F2FE" },
-                ]}
-              >
-                <Ionicons name="trending-up-outline" size={18} color="#0284C7" />
-              </View>
-              <View style={styles.statTextWrap}>
-                <Text style={[styles.statLabel, { color: colors.textMuted }]}>
-                  Upcoming / Active
-                </Text>
-                <Text style={[styles.statValue, { color: colors.textPrimary }]}>
-                  {summaryStats.upcomingCount + summaryStats.ongoingCount}
-                </Text>
-              </View>
-            </View>
-
-            <TouchableOpacity
-              style={[
-                styles.statCard,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-              disabled={!summaryStats.nextHoliday}
-              onPress={() => {
-                if (summaryStats.nextHoliday) {
-                  setSelectedHoliday(summaryStats.nextHoliday);
-                }
-              }}
-              activeOpacity={0.8}
-            >
-              <View
-                style={[
-                  styles.statIconBox,
-                  { backgroundColor: isDark ? "#064E3B" : "#ECFDF5" },
-                ]}
-              >
-                <Ionicons name="sparkles-outline" size={18} color="#10B981" />
-              </View>
-              <View style={styles.statTextWrap}>
-                <Text style={[styles.statLabel, { color: colors.textMuted }]}>
-                  {summaryStats.nextHoliday?.timelineStatus === "ongoing"
-                    ? "Active Holiday"
-                    : "Next Holiday"}
-                </Text>
-                <Text
-                  style={[styles.statNextTitle, { color: colors.textPrimary }]}
-                  numberOfLines={1}
+        {holidaysError && apiHolidays.length === 0 ? (
+          <ErrorState
+            title="Failed to Load Holidays"
+            message={holidaysError}
+            onRetry={handleRetry}
+          />
+        ) : (
+          <>
+            {/* Summary Metrics Grid */}
+            {normalizedHolidays.length > 0 && (
+              <View style={styles.statsGrid}>
+                <View
+                  style={[
+                    styles.statCard,
+                    { backgroundColor: colors.cardBg, borderColor: colors.border },
+                  ]}
                 >
-                  {summaryStats.nextHoliday ? summaryStats.nextHoliday.title : "—"}
-                </Text>
-                {summaryStats.nextHoliday ? (
-                  <Text style={[styles.statNextDate, { color: colors.textMuted }]}>
-                    {summaryStats.nextHoliday.fromDisplay}
-                  </Text>
-                ) : null}
-              </View>
-            </TouchableOpacity>
-          </View>
-        )}
+                  <View style={[styles.statIconBox, { backgroundColor: colors.primaryLight }]}>
+                    <Ionicons name="calendar-outline" size={18} color={colors.primary} />
+                  </View>
+                  <View style={styles.statTextWrap}>
+                    <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+                      Total Holidays
+                    </Text>
+                    <Text style={[styles.statValue, { color: colors.textPrimary }]}>
+                      {summaryStats.totalHolidays}
+                    </Text>
+                  </View>
+                </View>
 
-        {/* Dynamic Year Filter Chips */}
-        {availableYears.length > 1 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.yearFilterRow}
-          >
-            <TouchableOpacity
-              style={[
-                styles.filterChip,
-                {
-                  backgroundColor: yearFilter === "all" ? colors.primary : colors.surfaceSubtle,
-                  borderColor: yearFilter === "all" ? colors.primary : colors.border,
-                },
-              ]}
-              onPress={() => handleYearChange("all")}
-            >
-              <Text
-                style={[
-                  styles.filterChipText,
-                  { color: yearFilter === "all" ? "#FFFFFF" : colors.textSecondary },
-                ]}
-              >
-                All Years
-              </Text>
-            </TouchableOpacity>
-            {availableYears.map((yr) => {
-              const active = yearFilter === String(yr);
-              return (
+                <View
+                  style={[
+                    styles.statCard,
+                    { backgroundColor: colors.cardBg, borderColor: colors.border },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.statIconBox,
+                      { backgroundColor: isDark ? "#7F1D1D" : "#FEE2E2" },
+                    ]}
+                  >
+                    <Ionicons name="sunny-outline" size={18} color="#EF4444" />
+                  </View>
+                  <View style={styles.statTextWrap}>
+                    <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+                      Vacation Days
+                    </Text>
+                    <Text style={[styles.statValue, { color: colors.textPrimary }]}>
+                      {summaryStats.totalDays}
+                    </Text>
+                  </View>
+                </View>
+
+                <View
+                  style={[
+                    styles.statCard,
+                    { backgroundColor: colors.cardBg, borderColor: colors.border },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.statIconBox,
+                      { backgroundColor: isDark ? "#0C4A6E" : "#E0F2FE" },
+                    ]}
+                  >
+                    <Ionicons name="trending-up-outline" size={18} color="#0284C7" />
+                  </View>
+                  <View style={styles.statTextWrap}>
+                    <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+                      Upcoming / Active
+                    </Text>
+                    <Text style={[styles.statValue, { color: colors.textPrimary }]}>
+                      {summaryStats.upcomingCount + summaryStats.ongoingCount}
+                    </Text>
+                  </View>
+                </View>
+
                 <TouchableOpacity
-                  key={yr}
+                  style={[
+                    styles.statCard,
+                    { backgroundColor: colors.cardBg, borderColor: colors.border },
+                  ]}
+                  disabled={!summaryStats.nextHoliday}
+                  onPress={() => {
+                    if (summaryStats.nextHoliday) {
+                      setSelectedHoliday(summaryStats.nextHoliday);
+                    }
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <View
+                    style={[
+                      styles.statIconBox,
+                      { backgroundColor: isDark ? "#064E3B" : "#ECFDF5" },
+                    ]}
+                  >
+                    <Ionicons name="sparkles-outline" size={18} color="#10B981" />
+                  </View>
+                  <View style={styles.statTextWrap}>
+                    <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+                      {summaryStats.nextHoliday?.timelineStatus === "ongoing"
+                        ? "Active Holiday"
+                        : "Next Holiday"}
+                    </Text>
+                    <Text
+                      style={[styles.statNextTitle, { color: colors.textPrimary }]}
+                      numberOfLines={1}
+                    >
+                      {summaryStats.nextHoliday ? summaryStats.nextHoliday.title : "—"}
+                    </Text>
+                    {summaryStats.nextHoliday ? (
+                      <Text style={[styles.statNextDate, { color: colors.textMuted }]}>
+                        {summaryStats.nextHoliday.fromDisplay}
+                      </Text>
+                    ) : null}
+                  </View>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {/* Dynamic Year Filter Chips */}
+            {availableYears.length > 1 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.yearFilterRow}
+              >
+                <TouchableOpacity
                   style={[
                     styles.filterChip,
                     {
-                      backgroundColor: active ? colors.primary : colors.surfaceSubtle,
-                      borderColor: active ? colors.primary : colors.border,
+                      backgroundColor:
+                        yearFilter === "all" ? colors.primary : colors.surfaceSubtle,
+                      borderColor: yearFilter === "all" ? colors.primary : colors.border,
                     },
                   ]}
-                  onPress={() => handleYearChange(String(yr))}
+                  onPress={() => handleYearChange("all")}
                 >
                   <Text
                     style={[
                       styles.filterChipText,
-                      { color: active ? "#FFFFFF" : colors.textSecondary },
+                      { color: yearFilter === "all" ? "#FFFFFF" : colors.textSecondary },
                     ]}
                   >
-                    {yr}
+                    All Years
                   </Text>
                 </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        )}
-
-        {/* MODE 1: CALENDAR VIEW */}
-        {viewMode === "calendar" && (
-          <>
-            <View
-              style={[
-                styles.calendarCard,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-            >
-              {/* Color Legend */}
-              <View style={[styles.legendRow, { borderBottomColor: colors.border }]}>
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#EF4444" }]} />
-                  <Text style={[styles.legendText, { color: colors.textSecondary }]}>
-                    Single-Day
-                  </Text>
-                </View>
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#4F46E5" }]} />
-                  <Text style={[styles.legendText, { color: colors.textSecondary }]}>
-                    Multi-Day
-                  </Text>
-                </View>
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#10B981" }]} />
-                  <Text style={[styles.legendText, { color: colors.textSecondary }]}>Ongoing</Text>
-                </View>
-              </View>
-
-              {/* Calendar Toolbar */}
-              <View style={styles.calendarToolbar}>
-                <View style={styles.navArrowsGroup}>
-                  <TouchableOpacity
-                    style={[
-                      styles.calNavBtn,
-                      { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                    ]}
-                    onPress={handlePrevMonth}
-                  >
-                    <Ionicons name="chevron-back" size={18} color={colors.textPrimary} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[
-                      styles.calNavBtn,
-                      { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                    ]}
-                    onPress={handleNextMonth}
-                  >
-                    <Ionicons name="chevron-forward" size={18} color={colors.textPrimary} />
-                  </TouchableOpacity>
-                </View>
-
-                <Text style={[styles.calendarMonthTitle, { color: colors.textPrimary }]}>
-                  {MONTH_NAMES[calendarCursor.month]} {calendarCursor.year}
-                </Text>
-
-                <TouchableOpacity
-                  style={[
-                    styles.todayBtn,
-                    { backgroundColor: colors.primaryLight, borderColor: colors.primary },
-                  ]}
-                  onPress={handleGoToday}
-                >
-                  <Text style={[styles.todayBtnText, { color: colors.primary }]}>Today</Text>
-                </TouchableOpacity>
-              </View>
-
-              {/* Weekday Headers */}
-              <View style={[styles.weekdayHeaderRow, { backgroundColor: colors.surfaceSubtle }]}>
-                {WEEKDAYS.map((dayLabel) => (
-                  <View key={dayLabel} style={styles.weekdayCell}>
-                    <Text style={[styles.weekdayText, { color: colors.textSecondary }]}>
-                      {dayLabel}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-
-              {/* Calendar Weeks Grid */}
-              {loadingHolidays && apiHolidays.length === 0 ? (
-                <View style={styles.calendarLoadingBox}>
-                  <ActivityIndicator size="large" color={colors.primary} />
-                  <Text style={[styles.loadingText, { color: colors.textSecondary }]}>
-                    Loading holiday calendar...
-                  </Text>
-                </View>
-              ) : (
-                <View style={styles.calendarGrid}>
-                  {calendarWeeks.map((week, wIdx) => (
-                    <View
-                      key={`week-${wIdx}`}
+                {availableYears.map((yr) => {
+                  const active = yearFilter === String(yr);
+                  return (
+                    <TouchableOpacity
+                      key={yr}
                       style={[
-                        styles.calendarWeekRow,
-                        wIdx < calendarWeeks.length - 1 && {
-                          borderBottomWidth: 1,
-                          borderBottomColor: colors.border,
+                        styles.filterChip,
+                        {
+                          backgroundColor: active ? colors.primary : colors.surfaceSubtle,
+                          borderColor: active ? colors.primary : colors.border,
                         },
                       ]}
+                      onPress={() => handleYearChange(String(yr))}
                     >
-                      {week.map((cell) => {
-                        if (cell.day === null) {
-                          return <View key={cell.ymd} style={styles.calendarDayCell} />;
-                        }
-
-                        const dayEvents = dayHolidaysMap.get(cell.ymd) || [];
-                        const hasEvents = dayEvents.length > 0;
-                        const isToday = cell.ymd === todayYmd;
-                        const isSelected = cell.ymd === selectedDateYmd;
-
-                        const primaryEvent = dayEvents[0];
-                        const eventBg = !primaryEvent
-                          ? "transparent"
-                          : primaryEvent.timelineStatus === "ongoing"
-                          ? isDark
-                            ? "#064E3B80"
-                            : "#ECFDF5"
-                          : primaryEvent.durationDays > 1
-                          ? isDark
-                            ? "#312E8180"
-                            : "#EEF2FF"
-                          : isDark
-                          ? "#7F1D1D70"
-                          : "#FEF2F2";
-
-                        const dotColor = primaryEvent ? getAccentColor(primaryEvent) : "transparent";
-
-                        return (
-                          <TouchableOpacity
-                            key={cell.ymd}
-                            style={[
-                              styles.calendarDayCell,
-                              hasEvents && { backgroundColor: eventBg },
-                              isSelected && {
-                                borderWidth: 1.5,
-                                borderColor: colors.primary,
-                              },
-                            ]}
-                            activeOpacity={hasEvents ? 0.7 : 1}
-                            onPress={() => handleDayPress(cell.ymd)}
-                          >
-                            <View
-                              style={[
-                                styles.dayNumberCircle,
-                                isToday && { backgroundColor: colors.primary },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.dayNumberText,
-                                  {
-                                    color: isToday
-                                      ? "#FFFFFF"
-                                      : hasEvents
-                                      ? dotColor
-                                      : colors.textPrimary,
-                                    fontWeight: isToday || hasEvents ? "700" : "500",
-                                  },
-                                ]}
-                              >
-                                {cell.day}
-                              </Text>
-                            </View>
-
-                            {hasEvents && (
-                              <View style={styles.cellEventWrap}>
-                                <View
-                                  style={[styles.cellEventPill, { backgroundColor: dotColor }]}
-                                >
-                                  <Text style={styles.cellEventText} numberOfLines={1}>
-                                    {primaryEvent.title}
-                                  </Text>
-                                </View>
-                                {dayEvents.length > 1 && (
-                                  <Text style={[styles.moreEventsText, { color: colors.primary }]}>
-                                    +{dayEvents.length - 1} more
-                                  </Text>
-                                )}
-                              </View>
-                            )}
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                  ))}
-                </View>
-              )}
-            </View>
-
-            {/* Monthly Holiday Breakdown Section */}
-            <View style={styles.monthSectionHeader}>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.monthSectionTitle, { color: colors.textPrimary }]}>
-                  {MONTH_NAMES[calendarCursor.month]} {calendarCursor.year}
-                </Text>
-                <Text style={[styles.monthSectionSub, { color: colors.textSecondary }]}>
-                  {selectedDateYmd
-                    ? `Filtered to ${formatDisplayDate(parseLocalDate(selectedDateYmd))}`
-                    : "Holidays scheduled in this month"}
-                </Text>
-              </View>
-
-              {selectedDateYmd ? (
-                <TouchableOpacity
-                  style={[styles.showAllMonthBtn, { borderColor: colors.primary }]}
-                  onPress={() => setSelectedDateYmd(null)}
-                >
-                  <Text style={[styles.showAllMonthText, { color: colors.primary }]}>
-                    Show All ({currentMonthHolidays.length})
-                  </Text>
-                </TouchableOpacity>
-              ) : (
-                <View style={[styles.countBadge, { backgroundColor: colors.primaryLight }]}>
-                  <Text style={[styles.countBadgeText, { color: colors.primary }]}>
-                    {currentMonthHolidays.length}
-                  </Text>
-                </View>
-              )}
-            </View>
-
-            {displayedMonthHolidays.length === 0 ? (
-              <View
-                style={[
-                  styles.emptyContainer,
-                  { backgroundColor: colors.cardBg, borderColor: colors.border },
-                ]}
-              >
-                <Ionicons name="calendar-clear-outline" size={44} color={colors.textMuted} />
-                <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
-                  No Holidays This Month
-                </Text>
-                <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-                  No holidays are scheduled in {MONTH_NAMES[calendarCursor.month]}{" "}
-                  {calendarCursor.year}.
-                </Text>
-              </View>
-            ) : (
-              displayedMonthHolidays.map((h, idx) => renderHolidayCard(h, idx))
+                      <Text
+                        style={[
+                          styles.filterChipText,
+                          { color: active ? "#FFFFFF" : colors.textSecondary },
+                        ]}
+                      >
+                        {yr}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             )}
-          </>
-        )}
 
-        {/* MODE 2: TABLE / LIST VIEW */}
-        {viewMode === "list" && (
-          <>
-            {/* Search Input */}
-            <View
-              style={[
-                styles.searchInputWrapper,
-                { backgroundColor: colors.cardBg, borderColor: colors.border },
-              ]}
-            >
-              <Ionicons name="search-outline" size={18} color={colors.textMuted} />
-              <TextInput
-                style={[styles.searchInput, { color: colors.textPrimary }]}
-                placeholder="Search holidays..."
-                placeholderTextColor={colors.textMuted}
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-              />
-              {searchQuery.length > 0 && (
-                <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={8}>
-                  <Ionicons name="close-circle" size={18} color={colors.textMuted} />
-                </TouchableOpacity>
-              )}
-            </View>
+            {/* MODE 1: CALENDAR VIEW */}
+            {viewMode === "calendar" && (
+              <>
+                <HolidayCalendarView
+                  year={calendarCursor.year}
+                  monthIndex={calendarCursor.monthIndex}
+                  calendarWeeks={calendarWeeks}
+                  dayHolidaysMap={dayHolidaysMap}
+                  todayYmd={todayYmd}
+                  selectedDateYmd={selectedDateYmd}
+                  loading={loadingHolidays && apiHolidays.length === 0}
+                  canPrevMonth={canPrevMonth}
+                  canNextMonth={canNextMonth}
+                  onPrevMonth={handlePrevMonth}
+                  onNextMonth={handleNextMonth}
+                  onGoToday={handleGoToday}
+                  onOpenMonthYearPicker={handleOpenMonthYearPicker}
+                  onDayPress={handleDayPress}
+                />
 
-            {/* Status Filter Chips */}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.statusFilterContent}
-            >
-              {STATUS_FILTERS.map((st) => {
-                const active = statusFilter === st.key;
-                return (
-                  <TouchableOpacity
-                    key={st.key}
-                    style={[
-                      styles.statusChip,
-                      {
-                        backgroundColor: active ? colors.primaryLight : "transparent",
-                        borderColor: active ? colors.primary : colors.border,
-                      },
-                    ]}
-                    onPress={() => setStatusFilter(st.key)}
-                  >
-                    <Text
-                      style={[
-                        styles.statusChipText,
-                        { color: active ? colors.primary : colors.textSecondary },
-                      ]}
-                    >
-                      {st.label}
+                {/* Monthly Holiday Breakdown Section */}
+                <View style={styles.monthSectionHeader}>
+                  <View style={styles.monthSectionTitleWrap}>
+                    <Text style={[styles.monthSectionTitle, { color: colors.textPrimary }]}>
+                      {FULL_MONTHS[calendarCursor.monthIndex]} {calendarCursor.year}
                     </Text>
-                  </TouchableOpacity>
-                );
-              })}
+                    <Text style={[styles.monthSectionSub, { color: colors.textSecondary }]}>
+                      {selectedDateYmd
+                        ? `Filtered to ${formatDisplayDate(selectedDateYmd, "—")}`
+                        : "Holidays scheduled in this month"}
+                    </Text>
+                  </View>
 
-              {hasActiveFilters && (
-                <TouchableOpacity
-                  style={[styles.clearFilterBtn, { borderColor: "#EF4444" }]}
-                  onPress={clearFilters}
-                >
-                  <Ionicons name="close" size={13} color="#EF4444" />
-                  <Text style={styles.clearFilterText}>Reset</Text>
-                </TouchableOpacity>
-              )}
-            </ScrollView>
+                  {selectedDateYmd ? (
+                    <TouchableOpacity
+                      style={[styles.showAllMonthBtn, { borderColor: colors.primary }]}
+                      onPress={() => setSelectedDateYmd(null)}
+                    >
+                      <Text style={[styles.showAllMonthText, { color: colors.primary }]}>
+                        Show All ({currentMonthHolidays.length})
+                      </Text>
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={[styles.countBadge, { backgroundColor: colors.primaryLight }]}>
+                      <Text style={[styles.countBadgeText, { color: colors.primary }]}>
+                        {currentMonthHolidays.length}
+                      </Text>
+                    </View>
+                  )}
+                </View>
 
-            {loadingHolidays && apiHolidays.length === 0 ? (
-              <View style={styles.calendarLoadingBox}>
-                <ActivityIndicator size="large" color={colors.primary} />
-                <Text style={[styles.loadingText, { color: colors.textSecondary }]}>
-                  Loading holidays...
-                </Text>
-              </View>
-            ) : filteredHolidays.length === 0 ? (
-              <View
-                style={[
-                  styles.emptyContainer,
-                  { backgroundColor: colors.cardBg, borderColor: colors.border },
-                ]}
-              >
-                <Ionicons name="calendar-outline" size={48} color={colors.textMuted} />
-                <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
-                  No Holidays Found
-                </Text>
-                <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-                  No holidays match the selected filters in the academic calendar.
-                </Text>
-                {hasActiveFilters && (
-                  <TouchableOpacity
-                    style={[styles.resetBtn, { backgroundColor: colors.primary }]}
-                    onPress={clearFilters}
-                  >
-                    <Text style={styles.resetBtnText}>Reset Filters</Text>
-                  </TouchableOpacity>
+                {displayedMonthHolidays.length === 0 ? (
+                  <EmptyState
+                    icon="calendar-clear-outline"
+                    title="No Holidays This Month"
+                    subtitle={`No holidays are scheduled in ${FULL_MONTHS[calendarCursor.monthIndex]} ${calendarCursor.year}.`}
+                  />
+                ) : (
+                  displayedMonthHolidays.map((h, idx) => (
+                    <HolidayCard
+                      key={h.id ?? idx}
+                      holiday={h}
+                      onPress={setSelectedHoliday}
+                    />
+                  ))
                 )}
-              </View>
-            ) : (
-              filteredHolidays.map((h, idx) => renderHolidayCard(h, idx))
+              </>
+            )}
+
+            {/* MODE 2: TABLE / LIST VIEW */}
+            {viewMode === "list" && (
+              <>
+                <SearchFilterBar
+                  searchQuery={searchQuery}
+                  onChangeSearch={setSearchQuery}
+                  placeholder="Search holidays..."
+                  horizontalPadding={0}
+                  filterRows={listFilterRows}
+                  containerStyle={styles.listSearchBar}
+                />
+
+                {loadingHolidays && apiHolidays.length === 0 ? (
+                  <LoadingState message="Loading holidays..." />
+                ) : filteredHolidays.length === 0 ? (
+                  <EmptyState
+                    icon="calendar-outline"
+                    title="No Holidays Found"
+                    subtitle="No holidays match the selected filters in the academic calendar."
+                    actionLabel={hasActiveFilters ? "Reset Filters" : undefined}
+                    onAction={hasActiveFilters ? clearFilters : undefined}
+                  />
+                ) : (
+                  filteredHolidays.map((h, idx) => (
+                    <HolidayCard
+                      key={h.id ?? idx}
+                      holiday={h}
+                      onPress={setSelectedHoliday}
+                    />
+                  ))
+                )}
+              </>
             )}
           </>
         )}
       </ScrollView>
 
-      {/* View Holiday Details Modal */}
-      {selectedHoliday && (
-        <Modal
-          visible={!!selectedHoliday}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setSelectedHoliday(null)}
-        >
-          <View style={styles.modalOverlay}>
-            <View
-              style={[
-                styles.modalCard,
-                { backgroundColor: colors.surface, borderColor: colors.border },
-              ]}
-            >
-              <View style={styles.modalHeader}>
-                <View style={{ flex: 1, paddingRight: 12 }}>
-                  <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
-                    {selectedHoliday.title}
-                  </Text>
-                  <View style={[styles.metaBadgeRow, { marginTop: 8 }]}>
-                    {(() => {
-                      const st = getStatusMeta(selectedHoliday.timelineStatus);
-                      return (
-                        <View style={[styles.statusBadge, { backgroundColor: st.bg }]}>
-                          <Ionicons name={st.icon} size={12} color={st.color} />
-                          <Text style={[styles.statusBadgeText, { color: st.color }]}>
-                            {st.label}
-                          </Text>
-                        </View>
-                      );
-                    })()}
-                    {selectedHoliday.durationDays > 0 && (
-                      <View
-                        style={[
-                          styles.durationPill,
-                          { backgroundColor: colors.surfaceSubtle },
-                        ]}
-                      >
-                        <Text style={[styles.durationPillText, { color: colors.textPrimary }]}>
-                          {selectedHoliday.durationDays}{" "}
-                          {selectedHoliday.durationDays === 1 ? "Day" : "Days"}
-                        </Text>
-                      </View>
-                    )}
-                    {selectedHoliday.branch_name ? (
-                      <View
-                        style={[styles.branchPill, { backgroundColor: colors.primaryLight }]}
-                      >
-                        <Ionicons name="business-outline" size={11} color={colors.primary} />
-                        <Text style={[styles.branchPillText, { color: colors.primary }]}>
-                          {selectedHoliday.branch_name}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                </View>
+      <HolidayDetailModal
+        holiday={selectedHoliday}
+        onClose={() => setSelectedHoliday(null)}
+      />
 
-                <TouchableOpacity onPress={() => setSelectedHoliday(null)}>
-                  <Ionicons name="close-circle-outline" size={26} color={colors.textMuted} />
-                </TouchableOpacity>
-              </View>
-
-              {/* From Date / To Date Boxes */}
-              <View style={styles.modalDateRow}>
-                <View
-                  style={[
-                    styles.modalDateBox,
-                    { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                  ]}
-                >
-                  <Text style={[styles.modalDateLabel, { color: colors.textMuted }]}>
-                    From Date
-                  </Text>
-                  <View style={styles.modalDateValRow}>
-                    <Ionicons name="calendar-outline" size={14} color={colors.primary} />
-                    <Text style={[styles.modalDateValue, { color: colors.textPrimary }]}>
-                      {selectedHoliday.fromDisplay}
-                    </Text>
-                  </View>
-                </View>
-
-                <View
-                  style={[
-                    styles.modalDateBox,
-                    { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                  ]}
-                >
-                  <Text style={[styles.modalDateLabel, { color: colors.textMuted }]}>To Date</Text>
-                  <View style={styles.modalDateValRow}>
-                    <Ionicons name="calendar-outline" size={14} color={colors.textSecondary} />
-                    <Text style={[styles.modalDateValue, { color: colors.textPrimary }]}>
-                      {selectedHoliday.toDisplay}
-                    </Text>
-                  </View>
-                </View>
-              </View>
-
-              {/* Details Section */}
-              {selectedHoliday.cleanDetails ? (
-                <>
-                  <Text style={[styles.modalSectionLabel, { color: colors.textSecondary }]}>
-                    Details
-                  </Text>
-                  <ScrollView
-                    style={[
-                      styles.modalDetailsBox,
-                      { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                    ]}
-                    contentContainerStyle={{ padding: 14 }}
-                  >
-                    <Text style={[styles.modalDetailsText, { color: colors.textPrimary }]}>
-                      {selectedHoliday.cleanDetails}
-                    </Text>
-                  </ScrollView>
-                </>
-              ) : null}
-
-              <TouchableOpacity
-                style={[styles.closeModalBtn, { backgroundColor: colors.primary }]}
-                onPress={() => setSelectedHoliday(null)}
-              >
-                <Text style={styles.closeModalBtnText}>Close</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </Modal>
-      )}
+      <MonthYearPickerModal
+        visible={pickerVisible}
+        pickerYear={pickerYear}
+        selectedYear={calendarCursor.year}
+        selectedMonth={calendarCursor.monthIndex + 1}
+        todayYear={currentYear}
+        todayMonth={Number(todayYmd.slice(5, 7)) || new Date().getMonth() + 1}
+        minYear={MIN_HOLIDAY_YEAR}
+        maxYear={maxHolidayYear}
+        highlightedYears={availableYears}
+        onChangePickerYear={setPickerYear}
+        onSelectMonth={handleSelectPickerMonth}
+        onJumpToday={handleGoToday}
+        onClose={() => setPickerVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -1295,24 +891,6 @@ export default function HolidaysScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-  },
-  headerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-  },
-  backButton: {
-    marginRight: 12,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: "700",
-  },
-  headerSubtitle: {
-    fontSize: 12,
-    marginTop: 1,
   },
   refreshIconBtn: {
     width: 36,
@@ -1417,142 +995,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
   },
-  calendarCard: {
-    borderRadius: 16,
-    borderWidth: 1,
-    overflow: "hidden",
-    marginBottom: 18,
-  },
-  legendRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-  },
-  legendItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  legendDot: {
-    width: 9,
-    height: 9,
-    borderRadius: 5,
-  },
-  legendText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  calendarToolbar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  navArrowsGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  calNavBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  calendarMonthTitle: {
-    fontSize: 15.5,
-    fontWeight: "800",
-  },
-  todayBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-  },
-  todayBtnText: {
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  weekdayHeaderRow: {
-    flexDirection: "row",
-    paddingVertical: 8,
-  },
-  weekdayCell: {
-    flex: 1,
-    alignItems: "center",
-  },
-  weekdayText: {
-    fontSize: 11,
-    fontWeight: "700",
-    textTransform: "uppercase",
-  },
-  calendarGrid: {
-    width: "100%",
-  },
-  calendarWeekRow: {
-    flexDirection: "row",
-  },
-  calendarDayCell: {
-    flex: 1,
-    minHeight: 58,
-    paddingVertical: 5,
-    paddingHorizontal: 2,
-    alignItems: "center",
-  },
-  dayNumberCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  dayNumberText: {
-    fontSize: 12,
-  },
-  cellEventWrap: {
-    width: "100%",
-    marginTop: 3,
-    paddingHorizontal: 1,
-    alignItems: "center",
-  },
-  cellEventPill: {
-    width: "100%",
-    borderRadius: 4,
-    paddingHorizontal: 3,
-    paddingVertical: 1.5,
-  },
-  cellEventText: {
-    color: "#FFFFFF",
-    fontSize: 8.5,
-    fontWeight: "700",
-    textAlign: "center",
-  },
-  moreEventsText: {
-    fontSize: 8.5,
-    fontWeight: "700",
-    marginTop: 1,
-  },
-  calendarLoadingBox: {
-    paddingVertical: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-  },
-  loadingText: {
-    fontSize: 13,
-  },
   monthSectionHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     marginBottom: 12,
+  },
+  monthSectionTitleWrap: {
+    flex: 1,
   },
   monthSectionTitle: {
     fontSize: 15.5,
@@ -1581,227 +1031,8 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "700",
   },
-  searchInputWrapper: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    height: 42,
-    gap: 8,
-    marginBottom: 10,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 13.5,
-    paddingVertical: 0,
-  },
-  statusFilterContent: {
-    gap: 8,
-    alignItems: "center",
-    paddingBottom: 12,
-  },
-  statusChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: 16,
-    borderWidth: 1,
-  },
-  statusChipText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  clearFilterBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 16,
-    borderWidth: 1,
-    gap: 3,
-  },
-  clearFilterText: {
-    color: "#EF4444",
-    fontSize: 11.5,
-    fontWeight: "700",
-  },
-  holidayCard: {
-    borderRadius: 14,
-    borderWidth: 1,
-    borderLeftWidth: 4,
-    padding: 14,
-    marginBottom: 10,
-  },
-  cardTopRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  holidayTitle: {
-    flex: 1,
-    fontSize: 14.5,
-    fontWeight: "700",
-  },
-  statusBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 12,
-    gap: 4,
-  },
-  statusBadgeText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  metaBadgeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-    marginTop: 9,
-  },
-  datePill: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    borderWidth: 1,
-    gap: 5,
-  },
-  datePillText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  durationPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-  },
-  durationPillText: {
-    fontSize: 11.5,
-    fontWeight: "700",
-  },
-  branchPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    gap: 4,
-  },
-  branchPillText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  detailsPreview: {
-    fontSize: 12.5,
-    lineHeight: 18,
-    marginTop: 8,
-  },
-  emptyContainer: {
-    borderRadius: 16,
-    borderWidth: 1,
-    paddingVertical: 36,
-    paddingHorizontal: 20,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  emptyTitle: {
-    fontSize: 15.5,
-    fontWeight: "700",
-    marginTop: 10,
-  },
-  emptySubtitle: {
-    fontSize: 12.5,
-    textAlign: "center",
-    marginTop: 4,
-    lineHeight: 18,
-  },
-  resetBtn: {
-    marginTop: 14,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  resetBtnText: {
-    color: "#FFFFFF",
-    fontSize: 12.5,
-    fontWeight: "700",
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.45)",
-    justifyContent: "center",
-    padding: 18,
-  },
-  modalCard: {
-    borderRadius: 18,
-    borderWidth: 1,
-    padding: 18,
-    maxHeight: "82%",
-  },
-  modalHeader: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
-    marginBottom: 14,
-  },
-  modalTitle: {
-    fontSize: 17,
-    fontWeight: "800",
-  },
-  modalDateRow: {
-    flexDirection: "row",
-    gap: 10,
-    marginBottom: 14,
-  },
-  modalDateBox: {
-    flex: 1,
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 11,
-  },
-  modalDateLabel: {
-    fontSize: 11,
-    fontWeight: "600",
-    marginBottom: 4,
-  },
-  modalDateValRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  modalDateValue: {
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  modalSectionLabel: {
-    fontSize: 12,
-    fontWeight: "700",
-    marginBottom: 6,
-  },
-  modalDetailsBox: {
-    borderRadius: 12,
-    borderWidth: 1,
-    maxHeight: 210,
-    marginBottom: 14,
-  },
-  modalDetailsText: {
-    fontSize: 13.5,
-    lineHeight: 20,
-  },
-  closeModalBtn: {
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  closeModalBtnText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "700",
+  listSearchBar: {
+    marginTop: -10,
+    marginBottom: 8,
   },
 });

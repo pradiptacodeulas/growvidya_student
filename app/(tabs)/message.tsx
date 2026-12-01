@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   StyleSheet,
   Text,
@@ -12,172 +12,371 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter, useFocusEffect } from "expo-router";
+import type { Socket } from "socket.io-client";
 import { useTheme } from "../../context/ThemeContext";
 import { useApp } from "../../context/AppContext";
 import { useAuth } from "../../context/AuthContext";
 import { messageService, Contact } from "../../services/messageService";
-import { connectSocket } from "../../services/socket.service";
-import { Avatar } from "../../components/Avatar";
+import { connectSocket, subscribeSocketChange } from "../../services/socket.service";
+import { ContactRow, isAdminRole } from "../../components/chat/ContactRow";
+import {
+  EmptyState,
+  ErrorState,
+  InlineErrorBanner,
+  LoadingState,
+} from "../../components/common/StateView";
+
+const normalizeRole = (role?: string | null): string =>
+  String(role || "teacher").toLowerCase();
+
+const getContactKey = (role?: string | null, id?: number | string | null): string =>
+  `${normalizeRole(role)}_${Number(id || 0)}`;
 
 export default function MessageScreen() {
-  const { colors } = useTheme();
+  const { colors, isDark } = useTheme();
   const router = useRouter();
   const { token } = useAuth();
-  const { fetchUnreadCount } = useApp();
+  const { activeChatKey, fetchUnreadCount } = useApp();
 
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMode, setFilterMode] = useState<"ALL" | "UNREAD">("ALL");
 
-  const loadContacts = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const res = await messageService.getContacts();
-      if (res.success && Array.isArray(res.data)) {
-        setContacts(res.data);
+  const isMountedRef = useRef(true);
+  const contactsAbortRef = useRef<AbortController | null>(null);
+  const contactsRef = useRef<Contact[]>([]);
+  const activeChatKeyRef = useRef<string | null>(activeChatKey);
+  const hasLoadedOnceRef = useRef(false);
+  const onlineUsersRef = useRef<Set<string>>(new Set());
+  const hasOnlineSnapshotRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (contactsAbortRef.current) {
+        contactsAbortRef.current.abort();
+        contactsAbortRef.current = null;
       }
-    } catch (err) {
-      console.warn("Failed to load contacts:", err);
-    } finally {
+    };
+  }, []);
+
+  useEffect(() => {
+    activeChatKeyRef.current = activeChatKey;
+  }, [activeChatKey]);
+
+  useEffect(() => {
+    contactsRef.current = contacts;
+  }, [contacts]);
+
+  useEffect(() => {
+    if (!token) {
+      if (contactsAbortRef.current) {
+        contactsAbortRef.current.abort();
+        contactsAbortRef.current = null;
+      }
+      hasLoadedOnceRef.current = false;
+      hasOnlineSnapshotRef.current = false;
+      onlineUsersRef.current.clear();
+      contactsRef.current = [];
+      setContacts([]);
+      setError(null);
       setLoading(false);
       setRefreshing(false);
     }
+  }, [token]);
+
+  const loadContacts = useCallback(async (silent = false) => {
+    if (!isMountedRef.current) return;
+
+    if (contactsAbortRef.current) {
+      contactsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    contactsAbortRef.current = controller;
+
+    if (!silent) setLoading(true);
+    setError(null);
+    try {
+      const res = await messageService.getContacts(controller.signal);
+      if (!isMountedRef.current || res.aborted || controller.signal.aborted) return;
+
+      if (res.success && Array.isArray(res.data)) {
+        const merged = res.data.map((c) => {
+          const key = getContactKey(c.role, c.id);
+          if (hasOnlineSnapshotRef.current) {
+            return { ...c, is_online: onlineUsersRef.current.has(key) };
+          }
+          if (c.is_online) {
+            onlineUsersRef.current.add(key);
+          }
+          return c;
+        });
+        contactsRef.current = merged;
+        setContacts(merged);
+        hasLoadedOnceRef.current = true;
+      } else {
+        setError(res.message || "Failed to load conversations.");
+      }
+    } catch (err: any) {
+      if (
+        !isMountedRef.current ||
+        err?.aborted ||
+        err?.name === "AbortError" ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      console.warn("Failed to load contacts:", err);
+      setError(err?.message || "Unable to load conversations. Please try again.");
+    } finally {
+      if (isMountedRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
   }, []);
 
+  // Single focus-driven fetch with AbortController, gated on active auth token
   useFocusEffect(
     useCallback(() => {
-      loadContacts(true);
+      if (!token) return;
+      loadContacts(hasLoadedOnceRef.current);
       fetchUnreadCount();
-    }, [loadContacts, fetchUnreadCount])
+      return () => {
+        if (contactsAbortRef.current) {
+          contactsAbortRef.current.abort();
+          contactsAbortRef.current = null;
+        }
+      };
+    }, [token, loadContacts, fetchUnreadCount])
   );
 
-  useEffect(() => {
-    loadContacts();
-    fetchUnreadCount();
-  }, [loadContacts, fetchUnreadCount]);
-
-  // Real-time socket event handlers for live contact list updates
+  // Real-time socket event handlers with automatic re-attach on socket replacement / reconnect
   useEffect(() => {
     if (!token) return;
-    let activeSocket: any = null;
-    let cleanup: (() => void) | null = null;
+    let isEffectActive = true;
+    let activeSocket: Socket | null = null;
+    let detachListeners: (() => void) | null = null;
 
-    const setupSocket = async () => {
-      activeSocket = await connectSocket(token);
-      if (!activeSocket) return;
+    const handleReceive = (newMsg: any) => {
+      if (!newMsg || !isMountedRef.current) return;
+      const senderId = Number(newMsg.sender);
+      const senderRole = normalizeRole(newMsg.sender_role);
+      const senderKey = getContactKey(senderRole, senderId);
+      const isInActiveChat =
+        Boolean(activeChatKeyRef.current) &&
+        String(activeChatKeyRef.current).toLowerCase() === senderKey;
 
-      const handleReceive = (newMsg: any) => {
-        const senderId = Number(newMsg.sender);
-        const senderRole = (newMsg.sender_role || "teacher").toLowerCase();
+      const existsInState = contactsRef.current.some(
+        (c) => getContactKey(c.role, c.id) === senderKey
+      );
 
+      if (!existsInState) {
+        loadContacts(true);
+      } else {
         setContacts((prev) => {
-          const idx = prev.findIndex(
-            (c) => Number(c.id) === senderId && (c.role || "teacher").toLowerCase() === senderRole
-          );
-          if (idx >= 0) {
-            const copy = [...prev];
-            const found = copy[idx];
-            const updated: Contact = {
-              ...found,
-              last_message: newMsg.message || (newMsg.file ? "Sent an attachment" : ""),
-              last_message_time: newMsg.time || new Date().toISOString(),
-              unread_count: (found.unread_count || found.unread || 0) + 1,
-            };
-            copy.splice(idx, 1);
-            return [updated, ...copy];
-          } else {
-            loadContacts(true);
-            return prev;
-          }
+          const idx = prev.findIndex((c) => getContactKey(c.role, c.id) === senderKey);
+          if (idx < 0) return prev;
+          const copy = [...prev];
+          const found = copy[idx];
+          const nextUnread = isInActiveChat
+            ? 0
+            : (found.unread_count || found.unread || 0) + 1;
+          const updated: Contact = {
+            ...found,
+            last_message: newMsg.message || (newMsg.file ? "Sent an attachment" : ""),
+            last_message_time: newMsg.time || new Date().toISOString(),
+            last_message_is_outgoing: false,
+            last_message_seen: isInActiveChat ? 1 : 0,
+            unread_count: nextUnread,
+            unread: nextUnread,
+          };
+          copy.splice(idx, 1);
+          return [updated, ...copy];
         });
+      }
 
+      if (!isInActiveChat) {
         fetchUnreadCount();
-      };
+      }
+    };
 
-      const handleOnlineList = (onlineKeys: string[]) => {
-        if (!Array.isArray(onlineKeys)) return;
-        setContacts((prev) =>
-          prev.map((c) => {
-            const role = (c.role || "teacher").toLowerCase();
-            const key = `${role}_${c.id}`;
-            return { ...c, is_online: onlineKeys.includes(key) };
-          })
-        );
-      };
+    const handleMessageSent = (newMsg: any) => {
+      if (!newMsg || !isMountedRef.current) return;
+      const receiverId = Number(newMsg.reciver);
+      const receiverRole = normalizeRole(newMsg.receiver_role);
+      const receiverKey = getContactKey(receiverRole, receiverId);
 
-      const handleUserOnline = (data: any) => {
-        if (!data?.userId) return;
-        const uid = Number(data.userId);
-        const urole = (data.role || "").toLowerCase();
+      const existsInState = contactsRef.current.some(
+        (c) => getContactKey(c.role, c.id) === receiverKey
+      );
+
+      if (!existsInState) {
+        loadContacts(true);
+        return;
+      }
+
+      setContacts((prev) => {
+        const idx = prev.findIndex((c) => getContactKey(c.role, c.id) === receiverKey);
+        if (idx < 0) return prev;
+        const copy = [...prev];
+        const found = copy[idx];
+        const updated: Contact = {
+          ...found,
+          last_message: newMsg.message || (newMsg.file ? "Sent an attachment" : ""),
+          last_message_time: newMsg.time || new Date().toISOString(),
+          last_message_is_outgoing: true,
+          last_message_seen: Number(newMsg.seen || 0),
+        };
+        copy.splice(idx, 1);
+        return [updated, ...copy];
+      });
+    };
+
+    const handleMessageDeleted = () => {
+      if (!isMountedRef.current) return;
+      loadContacts(true);
+    };
+
+    const handleOnlineList = (onlineKeys: string[]) => {
+      if (!Array.isArray(onlineKeys) || !isMountedRef.current) return;
+      onlineUsersRef.current = new Set(onlineKeys.map((k) => String(k).toLowerCase()));
+      hasOnlineSnapshotRef.current = true;
+      setContacts((prev) =>
+        prev.map((c) => {
+          const key = getContactKey(c.role, c.id);
+          return { ...c, is_online: onlineUsersRef.current.has(key) };
+        })
+      );
+    };
+
+    const handleUserOnline = (data: any) => {
+      if (!data?.userId || !isMountedRef.current) return;
+      const key = getContactKey(data.role, data.userId);
+      onlineUsersRef.current.add(key);
+      setContacts((prev) =>
+        prev.map((c) => (getContactKey(c.role, c.id) === key ? { ...c, is_online: true } : c))
+      );
+    };
+
+    const handleUserOffline = (data: any) => {
+      if (!data?.userId || !isMountedRef.current) return;
+      const key = getContactKey(data.role, data.userId);
+      onlineUsersRef.current.delete(key);
+      setContacts((prev) =>
+        prev.map((c) => (getContactKey(c.role, c.id) === key ? { ...c, is_online: false } : c))
+      );
+    };
+
+    // Remote contact read the student's outgoing messages -> only mark last_message_seen: 1
+    const handleMessagesRead = (data: any) => {
+      if (!data?.readerId || !isMountedRef.current) return;
+      const readerKey = getContactKey(data.readerRole, data.readerId);
+      setContacts((prev) =>
+        prev.map((c) =>
+          getContactKey(c.role, c.id) === readerKey ? { ...c, last_message_seen: 1 } : c
+        )
+      );
+    };
+
+    // Student read incoming messages (possibly on another session) -> zero unread for that sender
+    const handleUnreadCountUpdated = (data: any) => {
+      if (!isMountedRef.current) return;
+      if (data?.senderId) {
+        const senderKey = getContactKey(data.senderRole, data.senderId);
         setContacts((prev) =>
           prev.map((c) =>
-            Number(c.id) === uid && (c.role || "").toLowerCase() === urole
-              ? { ...c, is_online: true }
+            getContactKey(c.role, c.id) === senderKey
+              ? { ...c, unread_count: 0, unread: 0 }
               : c
           )
         );
-      };
+      }
+      fetchUnreadCount();
+    };
 
-      const handleUserOffline = (data: any) => {
-        if (!data?.userId) return;
-        const uid = Number(data.userId);
-        const urole = (data.role || "").toLowerCase();
-        setContacts((prev) =>
-          prev.map((c) =>
-            Number(c.id) === uid && (c.role || "").toLowerCase() === urole
-              ? { ...c, is_online: false }
-              : c
-          )
-        );
-      };
+    const handleReconnect = () => {
+      if (!isMountedRef.current || !hasLoadedOnceRef.current) return;
+      loadContacts(true);
+      fetchUnreadCount();
+    };
 
-      const handleMessagesRead = (data: any) => {
-        if (data?.readerId) {
-          const readerId = Number(data.readerId);
-          const readerRole = (data.readerRole || "").toLowerCase();
-          setContacts((prev) =>
-            prev.map((c) =>
-              Number(c.id) === readerId && (c.role || "").toLowerCase() === readerRole
-                ? { ...c, unread_count: 0, last_message_seen: 1 }
-                : c
-            )
-          );
-        }
-        fetchUnreadCount();
-      };
+    const attachToSocket = (sock: Socket | null) => {
+      if (activeSocket === sock) return;
+      if (detachListeners) {
+        detachListeners();
+        detachListeners = null;
+      }
+      activeSocket = sock;
+      if (!sock) return;
 
-      activeSocket.on("receive_message", handleReceive);
-      activeSocket.on("online_users_list", handleOnlineList);
-      activeSocket.on("user_online", handleUserOnline);
-      activeSocket.on("user_offline", handleUserOffline);
-      activeSocket.on("messages_read", handleMessagesRead);
+      sock.on("connect", handleReconnect);
+      sock.on("receive_message", handleReceive);
+      sock.on("message_sent", handleMessageSent);
+      sock.on("message_deleted", handleMessageDeleted);
+      sock.on("online_users_list", handleOnlineList);
+      sock.on("user_online", handleUserOnline);
+      sock.on("user_offline", handleUserOffline);
+      sock.on("messages_read", handleMessagesRead);
+      sock.on("unread_count_updated", handleUnreadCountUpdated);
 
-      cleanup = () => {
-        activeSocket.off("receive_message", handleReceive);
-        activeSocket.off("online_users_list", handleOnlineList);
-        activeSocket.off("user_online", handleUserOnline);
-        activeSocket.off("user_offline", handleUserOffline);
-        activeSocket.off("messages_read", handleMessagesRead);
+      detachListeners = () => {
+        sock.off("connect", handleReconnect);
+        sock.off("receive_message", handleReceive);
+        sock.off("message_sent", handleMessageSent);
+        sock.off("message_deleted", handleMessageDeleted);
+        sock.off("online_users_list", handleOnlineList);
+        sock.off("user_online", handleUserOnline);
+        sock.off("user_offline", handleUserOffline);
+        sock.off("messages_read", handleMessagesRead);
+        sock.off("unread_count_updated", handleUnreadCountUpdated);
       };
     };
 
-    setupSocket();
+    const unsubscribeSocketChange = subscribeSocketChange((nextSocket) => {
+      if (!isEffectActive) return;
+      attachToSocket(nextSocket);
+    });
+
+    connectSocket(token).then((sock) => {
+      if (isEffectActive && sock) {
+        attachToSocket(sock);
+      }
+    });
 
     return () => {
-      if (cleanup) cleanup();
+      isEffectActive = false;
+      unsubscribeSocketChange();
+      if (detachListeners) {
+        detachListeners();
+        detachListeners = null;
+      }
+      activeSocket = null;
     };
   }, [token, loadContacts, fetchUnreadCount]);
 
+  const unreadConversationsCount = useMemo(
+    () => contacts.filter((c) => (c.unread_count || c.unread || 0) > 0).length,
+    [contacts]
+  );
+
   const filteredContacts = useMemo(() => {
+    const trimmedQuery = searchQuery.trim();
+    const q = trimmedQuery.toLowerCase();
     return contacts.filter((c) => {
+      const roleLabel = isAdminRole(c.role) ? "admin" : "teacher";
       const matchesSearch =
-        searchQuery.trim() === "" ||
-        c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (c.class_name && c.class_name.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (c.code && c.code.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (c.phone && c.phone.includes(searchQuery));
+        q === "" ||
+        String(c.name || "").toLowerCase().includes(q) ||
+        roleLabel.includes(q) ||
+        String(c.designation || "").toLowerCase().includes(q) ||
+        String(c.class_name || "").toLowerCase().includes(q) ||
+        String(c.code || "").toLowerCase().includes(q) ||
+        String(c.phone || "").includes(trimmedQuery);
 
       if (!matchesSearch) return false;
 
@@ -188,158 +387,83 @@ export default function MessageScreen() {
     });
   }, [contacts, searchQuery, filterMode]);
 
-  const handleOpenChat = (contact: Contact) => {
-    router.push({
-      pathname: "/chat/[id]",
-      params: {
-        id: String(contact.id),
-        role: contact.role || "teacher",
-        name: contact.name,
-        picture: contact.picture || "",
-        code: contact.code || "",
-        className: contact.class_name || "",
-        sectionName: contact.section_name || "",
-      },
-    });
-  };
+  const handleOpenChat = useCallback(
+    (contact: Contact) => {
+      router.push({
+        pathname: "/chat/[id]",
+        params: {
+          id: String(contact.id),
+          role: normalizeRole(contact.role),
+          name: contact.name || "",
+          picture: contact.picture || "",
+          code: contact.code || "",
+          className: contact.class_name || "",
+          sectionName: contact.section_name || "",
+        },
+      });
+    },
+    [router]
+  );
 
-  const formatMessageTime = (timeStr?: string | null) => {
-    if (!timeStr) return "";
-    try {
-      const date = new Date(timeStr);
-      if (isNaN(date.getTime())) return timeStr;
+  const renderContactItem = useCallback(
+    ({ item, index }: { item: Contact; index: number }) => (
+      <ContactRow
+        item={item}
+        isLastItem={index === filteredContacts.length - 1}
+        onPress={handleOpenChat}
+      />
+    ),
+    [filteredContacts.length, handleOpenChat]
+  );
 
-      const now = new Date();
-      const isToday =
-        date.getDate() === now.getDate() &&
-        date.getMonth() === now.getMonth() &&
-        date.getFullYear() === now.getFullYear();
+  const keyExtractor = useCallback(
+    (item: Contact) => getContactKey(item.role, item.id),
+    []
+  );
 
-      if (isToday) {
-        return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      }
-
-      const yesterday = new Date(now);
-      yesterday.setDate(yesterday.getDate() - 1);
-      const isYesterday =
-        date.getDate() === yesterday.getDate() &&
-        date.getMonth() === yesterday.getMonth() &&
-        date.getFullYear() === yesterday.getFullYear();
-
-      if (isYesterday) return "Yesterday";
-
-      return date.toLocaleDateString([], { month: "short", day: "numeric" });
-    } catch {
-      return timeStr;
-    }
-  };
-
-  const renderContactCard = ({ item }: { item: Contact }) => {
-    const unread = item.unread_count || item.unread || 0;
-    const designation = item.class_name
-      ? `Class ${item.class_name}${item.section_name ? ` - ${item.section_name}` : ""} Faculty`
-      : item.designation || "Faculty Member";
-
-    return (
-      <TouchableOpacity
-        style={[
-          styles.contactCard,
-          {
-            backgroundColor: colors.cardBg,
-            borderColor: unread > 0 ? colors.primaryLight : colors.border,
-            borderWidth: unread > 0 ? 1.5 : 1,
-          },
-        ]}
-        onPress={() => handleOpenChat(item)}
-        activeOpacity={0.7}
-      >
-        <View style={styles.avatarContainer}>
-          <Avatar
-            name={item.name}
-            picture={item.picture}
-            size={52}
-            style={styles.avatar}
-          />
-          {item.is_online ? (
-            <View style={styles.onlineBadge} />
-          ) : (
-            <View style={[styles.offlineBadge, { borderColor: colors.cardBg }]} />
+  return (
+    <SafeAreaView
+      style={[styles.container, { backgroundColor: colors.surface }]}
+      edges={["top", "left", "right"]}
+    >
+      {/* Fixed Header with Search & Filter */}
+      <View style={[styles.header, { backgroundColor: colors.surface }]}>
+        <View style={styles.headerRow}>
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Messages</Text>
+          {loading && contacts.length > 0 && (
+            <ActivityIndicator size="small" color={colors.primary} />
           )}
         </View>
 
-        <View style={styles.contactDetails}>
-          <View style={styles.topRow}>
-            <Text
-              style={[
-                styles.contactName,
-                { color: colors.textPrimary, fontWeight: unread > 0 ? "700" : "600" },
-              ]}
-              numberOfLines={1}
-            >
-              {item.name}
-            </Text>
-            <Text style={[styles.timeText, { color: unread > 0 ? colors.primary : colors.textMuted }]}>
-              {formatMessageTime(item.last_message_time)}
-            </Text>
-          </View>
-
-          <View style={styles.middleRow}>
-            <Text style={[styles.designationText, { color: colors.primary }]} numberOfLines={1}>
-              {designation}
-            </Text>
-          </View>
-
-          <View style={styles.bottomRow}>
-            <Text
-              style={[
-                styles.lastMessageText,
-                {
-                  color: unread > 0 ? colors.textPrimary : colors.textSecondary,
-                  fontWeight: unread > 0 ? "600" : "400",
-                },
-              ]}
-              numberOfLines={1}
-            >
-              {item.last_message || "Tap to start conversation..."}
-            </Text>
-
-            {unread > 0 && (
-              <View style={[styles.unreadBadge, { backgroundColor: colors.primary }]}>
-                <Text style={styles.unreadBadgeText}>{unread > 99 ? "99+" : unread}</Text>
-              </View>
-            )}
-          </View>
-        </View>
-      </TouchableOpacity>
-    );
-  };
-
-  return (
-    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={["left", "right"]}>
-      {/* Header */}
-      <View style={styles.header}>
-        <View style={styles.headerRow}>
-          <View>
-            <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Teacher Messages</Text>
-            <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
-              Direct communication with your subject teachers
-            </Text>
-          </View>
-          {loading && <ActivityIndicator size="small" color={colors.primary} />}
-        </View>
-
         {/* Search Bar */}
-        <View style={[styles.searchBox, { backgroundColor: colors.surfaceSubtle, borderColor: colors.border }]}>
-          <Ionicons name="search-outline" size={18} color={colors.textMuted} style={styles.searchIcon} />
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.surfaceSubtle,
+              borderColor: isDark ? colors.border : "transparent",
+            },
+          ]}
+        >
+          <Ionicons
+            name="search-outline"
+            size={18}
+            color={colors.textMuted}
+            style={styles.searchIcon}
+          />
           <TextInput
-            placeholder="Search teachers by name or subject..."
+            placeholder="Search teachers or admins..."
             placeholderTextColor={colors.textMuted}
             value={searchQuery}
             onChangeText={setSearchQuery}
             style={[styles.searchInput, { color: colors.textPrimary }]}
+            returnKeyType="search"
           />
           {searchQuery.length > 0 && (
-            <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <TouchableOpacity
+              onPress={() => setSearchQuery("")}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
               <Ionicons name="close-circle" size={18} color={colors.textMuted} />
             </TouchableOpacity>
           )}
@@ -356,9 +480,15 @@ export default function MessageScreen() {
               },
             ]}
             onPress={() => setFilterMode("ALL")}
+            activeOpacity={0.75}
           >
-            <Text style={[styles.filterChipText, { color: filterMode === "ALL" ? "#FFFFFF" : colors.textSecondary }]}>
-              All Teachers ({contacts.length})
+            <Text
+              style={[
+                styles.filterChipText,
+                { color: filterMode === "ALL" ? "#FFFFFF" : colors.textSecondary },
+              ]}
+            >
+              All ({contacts.length})
             </Text>
           </TouchableOpacity>
 
@@ -371,20 +501,39 @@ export default function MessageScreen() {
               },
             ]}
             onPress={() => setFilterMode("UNREAD")}
+            activeOpacity={0.75}
           >
-            <Text style={[styles.filterChipText, { color: filterMode === "UNREAD" ? "#FFFFFF" : colors.textSecondary }]}>
-              Unread
+            <Text
+              style={[
+                styles.filterChipText,
+                { color: filterMode === "UNREAD" ? "#FFFFFF" : colors.textSecondary },
+              ]}
+            >
+              {unreadConversationsCount > 0
+                ? `Unread (${unreadConversationsCount})`
+                : "Unread"}
             </Text>
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* Contacts List */}
+      {error && contacts.length > 0 && (
+        <InlineErrorBanner
+          message={error}
+          onRetry={() => loadContacts(true)}
+        />
+      )}
+
+      {/* Unified Conversation List */}
       <FlatList
         data={filteredContacts}
-        keyExtractor={(item) => `${item.role}_${item.id}`}
-        renderItem={renderContactCard}
-        contentContainerStyle={styles.listContent}
+        keyExtractor={keyExtractor}
+        renderItem={renderContactItem}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={[
+          styles.listContent,
+          filteredContacts.length === 0 && styles.listContentEmpty,
+        ]}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
@@ -399,19 +548,42 @@ export default function MessageScreen() {
           />
         }
         ListEmptyComponent={
-          !loading ? (
-            <View style={[styles.emptyContainer, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
-              <Ionicons name="chatbubbles-outline" size={48} color={colors.textMuted} />
-              <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>No Conversations Found</Text>
-              <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-                {searchQuery
-                  ? `No faculty matching "${searchQuery}".`
-                  : filterMode === "UNREAD"
-                  ? "You have no unread messages from your teachers."
-                  : "Your teachers will appear here once assigned to your class."}
-              </Text>
+          loading && contacts.length === 0 ? (
+            <LoadingState message="Loading conversations..." />
+          ) : error ? (
+            <View style={styles.stateWrap}>
+              <ErrorState
+                title="Could Not Load Messages"
+                message={error}
+                onRetry={() => loadContacts(false)}
+              />
             </View>
-          ) : null
+          ) : (
+            <View style={styles.stateWrap}>
+              <EmptyState
+                icon="chatbubbles-outline"
+                title="No Conversations Found"
+                subtitle={
+                  searchQuery
+                    ? `No teachers or admins matching "${searchQuery}".`
+                    : filterMode === "UNREAD"
+                    ? "You have no unread messages."
+                    : "Your teachers and school admins will appear here once available."
+                }
+                actionLabel={
+                  searchQuery || filterMode === "UNREAD" ? "Show All" : undefined
+                }
+                onAction={
+                  searchQuery || filterMode === "UNREAD"
+                    ? () => {
+                        setSearchQuery("");
+                        setFilterMode("ALL");
+                      }
+                    : undefined
+                }
+              />
+            </View>
+          )
         }
       />
     </SafeAreaView>
@@ -425,7 +597,7 @@ const styles = StyleSheet.create({
   header: {
     paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 8,
+    paddingBottom: 10,
   },
   headerRow: {
     flexDirection: "row",
@@ -437,18 +609,14 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: "700",
   },
-  headerSubtitle: {
-    fontSize: 13,
-    marginTop: 2,
-  },
   searchBox: {
     flexDirection: "row",
     alignItems: "center",
-    height: 44,
+    height: 42,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 12,
-    marginBottom: 12,
+    marginBottom: 10,
   },
   searchIcon: {
     marginRight: 8,
@@ -461,7 +629,6 @@ const styles = StyleSheet.create({
   filterRow: {
     flexDirection: "row",
     gap: 8,
-    marginBottom: 4,
   },
   filterChip: {
     paddingHorizontal: 14,
@@ -474,118 +641,12 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   listContent: {
-    padding: 16,
-    paddingTop: 8,
-    paddingBottom: 32,
+    paddingBottom: 24,
   },
-  contactCard: {
-    flexDirection: "row",
-    padding: 14,
-    borderRadius: 16,
-    marginBottom: 10,
-    alignItems: "center",
-    elevation: 2,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.06,
-    shadowRadius: 6,
+  listContentEmpty: {
+    flexGrow: 1,
   },
-  avatarContainer: {
-    position: "relative",
-    marginRight: 14,
-  },
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: "#E2E8F0",
-  },
-  onlineBadge: {
-    position: "absolute",
-    bottom: 0,
-    right: 0,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: "#10B981",
-    borderWidth: 2,
-    borderColor: "#FFFFFF",
-  },
-  offlineBadge: {
-    position: "absolute",
-    bottom: 0,
-    right: 0,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: "#94A3B8",
-    borderWidth: 2,
-    borderColor: "#FFFFFF",
-  },
-  contactDetails: {
-    flex: 1,
-  },
-  topRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 2,
-  },
-  contactName: {
-    fontSize: 15,
-    flex: 1,
-    marginRight: 8,
-  },
-  timeText: {
-    fontSize: 11,
-    fontWeight: "500",
-  },
-  middleRow: {
-    marginBottom: 4,
-  },
-  designationText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  bottomRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-  },
-  lastMessageText: {
-    fontSize: 13,
-    flex: 1,
-    marginRight: 10,
-  },
-  unreadBadge: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
-    paddingHorizontal: 6,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  unreadBadgeText: {
-    color: "#FFFFFF",
-    fontSize: 10,
-    fontWeight: "700",
-  },
-  emptyContainer: {
-    padding: 32,
-    borderRadius: 16,
-    borderWidth: 1,
-    alignItems: "center",
-    marginTop: 30,
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginTop: 12,
-  },
-  emptySubtitle: {
-    fontSize: 13,
-    textAlign: "center",
-    marginTop: 4,
-    lineHeight: 18,
+  stateWrap: {
+    paddingHorizontal: 16,
   },
 });

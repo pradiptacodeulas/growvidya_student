@@ -3,9 +3,19 @@ import Constants from "expo-constants";
 
 let inMemoryToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
+let isHandling401 = false;
+let isLoggingOut = false;
 
 export const setAuthToken = (token: string | null): void => {
   inMemoryToken = token;
+  if (token) {
+    isHandling401 = false;
+    isLoggingOut = false;
+  }
+};
+
+export const setLoggingOut = (loggingOut: boolean): void => {
+  isLoggingOut = loggingOut;
 };
 
 export const getAuthToken = (): string | null => {
@@ -24,17 +34,20 @@ const getHostFromExpo = (): string => {
   return hostUri ? hostUri.split(":")[0] : "localhost";
 };
 
+const replaceLocalHost = (rawUrl: string, expoHost: string): string => {
+  return rawUrl.replace(/localhost|127\.0\.0\.1/gi, expoHost).replace(/\/+$/, "");
+};
+
 export const getServerBaseUrl = (): string => {
   const expoHost = getHostFromExpo();
   const envServerUrl = process.env.EXPO_PUBLIC_SERVER_URL?.trim();
   if (envServerUrl) {
-    return envServerUrl.replace("localhost", expoHost).replace(/\/+$/, "");
+    return replaceLocalHost(envServerUrl, expoHost);
   }
   const envApiUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
   if (envApiUrl) {
-    return envApiUrl
-      .replace("localhost", expoHost)
-      .replace(/\/api\/v1\/?$/, "")
+    return replaceLocalHost(envApiUrl, expoHost)
+      .replace(/\/api\/v1\/?$/i, "")
       .replace(/\/+$/, "");
   }
   return "";
@@ -44,10 +57,53 @@ export const getBaseApiUrl = (): string => {
   const expoHost = getHostFromExpo();
   const envApiUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
   if (envApiUrl) {
-    return envApiUrl.replace("localhost", expoHost).replace(/\/+$/, "");
+    return replaceLocalHost(envApiUrl, expoHost);
   }
   const serverBase = getServerBaseUrl();
   return serverBase ? `${serverBase}/api/v1` : "";
+};
+
+const appendAuthTokenIfProtected = (resolvedUrl: string): string => {
+  if (!resolvedUrl || resolvedUrl.includes("token=") || !inMemoryToken) {
+    return resolvedUrl;
+  }
+  const isProtectedUpload = resolvedUrl.includes("/upload/");
+  const isProtectedLegacyAsset =
+    resolvedUrl.includes("/vidya_assets/") && !resolvedUrl.includes("/vidya_assets/images/");
+  if (!isProtectedUpload && !isProtectedLegacyAsset) {
+    return resolvedUrl;
+  }
+  const cleanToken = inMemoryToken.replace(/^Bearer\s+/i, "");
+  const sep = resolvedUrl.includes("?") ? "&" : "?";
+  return `${resolvedUrl}${sep}token=${encodeURIComponent(cleanToken)}`;
+};
+
+const resolveMediaPath = (rawPath: string): string => {
+  const base = getServerBaseUrl();
+  const normalized = rawPath.trim().replace(/\\/g, "/");
+
+  if (
+    normalized.startsWith("http://") ||
+    normalized.startsWith("https://") ||
+    normalized.startsWith("data:") ||
+    normalized.startsWith("file:")
+  ) {
+    let resolved = normalized;
+    if (/https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i.test(resolved) && base) {
+      resolved = resolved.replace(/https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i, base);
+    }
+    return appendAuthTokenIfProtected(resolved);
+  }
+
+  let clean = normalized.replace(/^public\//i, "").replace(/^\/+/, "");
+  if (clean.startsWith("vidya_assets/") && !clean.startsWith("vidya_assets/images/")) {
+    clean = `upload/${clean.slice("vidya_assets/".length)}`;
+  } else if (!clean.startsWith("upload/") && !clean.startsWith("vidya_assets/")) {
+    clean = `upload/${clean}`;
+  }
+
+  const resolvedUrl = base ? `${base}/${clean}` : `/${clean}`;
+  return appendAuthTokenIfProtected(resolvedUrl);
 };
 
 /**
@@ -62,25 +118,21 @@ export const getAvatarUrl = (
     Number(gender) === 2 ||
     String(gender).trim().toLowerCase() === "female" ||
     String(gender).trim().toLowerCase() === "f";
-  const defaultAvatar = isFemale
-    ? `${base}/vidya_assets/images/female-user.png`
-    : `${base}/vidya_assets/images/male-user.png`;
+  const defaultAvatar = base
+    ? isFemale
+      ? `${base}/vidya_assets/images/female-user.png`
+      : `${base}/vidya_assets/images/male-user.png`
+    : "";
 
   if (!picture || typeof picture !== "string" || picture.trim() === "") {
     return defaultAvatar;
   }
 
-  const trimmed = picture.trim();
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:") ||
-    trimmed.startsWith("file:")
-  ) {
-    return trimmed;
+  if (picture.includes("via.placeholder.com")) {
+    return defaultAvatar;
   }
 
-  return `${base}/${trimmed.replace(/^\/+/, "")}`;
+  return resolveMediaPath(picture);
 };
 
 /**
@@ -115,29 +167,19 @@ export const getNameInitials = (name?: string | null): string => {
     return (words[0][0] + words[words.length - 1][0]).toUpperCase();
   }
   if (words.length === 1 && words[0].length >= 2) {
-    return (words[0][0] + words[0][words[0].length - 1]).toUpperCase();
+    return words[0].slice(0, 2).toUpperCase();
   }
   return words[0]?.[0]?.toUpperCase() || "";
 };
 
 /**
- * Resolve full Document / Media URL
+ * Resolve full Document / Media URL (with JWT ?token= for protected /upload/* paths)
  */
 export const getFileUrl = (filePath?: string | null): string => {
   if (!filePath || typeof filePath !== "string" || filePath.trim() === "") {
     return "";
   }
-  const base = getServerBaseUrl();
-  const trimmed = filePath.trim();
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:") ||
-    trimmed.startsWith("file:")
-  ) {
-    return trimmed;
-  }
-  return `${base}/${trimmed.replace(/^\/+/, "")}`;
+  return resolveMediaPath(filePath);
 };
 
 const NON_ADMIN_SUBSCRIPTION_PAUSED_MSG =
@@ -158,6 +200,18 @@ const FEATURE_LOCK_CODES = new Set([
   "FEATURE_NOT_IN_PLAN",
   "FEATURE_NOT_INCLUDED",
 ]);
+
+const isPublicAuthEndpoint = (endpoint: string): boolean => {
+  const lower = endpoint.toLowerCase();
+  return (
+    lower.includes("/auth/login") ||
+    lower.includes("/auth/studentlogin") ||
+    lower.includes("passcode") ||
+    lower.includes("/auth/request-otp") ||
+    lower.includes("/auth/verify-otp") ||
+    lower.includes("/forgot-password")
+  );
+};
 
 /**
  * Format user-friendly error messages
@@ -213,23 +267,38 @@ export const cleanErrorMessage = (
 };
 
 /**
- * Universal apiFetch with automatic token injection and timeout
+ * Universal apiFetch with automatic token injection, caller AbortSignal support, and full-request timeout
  */
 export const apiFetch = async (
   endpoint: string,
   options: RequestInit = {},
   timeoutMs = 15000
-): Promise<{ success: boolean; message?: string; data?: any; error?: string; status: number }> => {
+): Promise<{
+  success: boolean;
+  message?: string;
+  data?: any;
+  errors?: any;
+  error?: string;
+  status: number;
+  aborted?: boolean;
+}> => {
   const base = getBaseApiUrl();
+  if (!endpoint.startsWith("http") && !base) {
+    const msg = "Server URL is not configured. Please check your app environment configuration.";
+    console.warn("[apiFetch] Missing EXPO_PUBLIC_API_URL / EXPO_PUBLIC_SERVER_URL.");
+    return { success: false, message: msg, error: msg, status: 0 };
+  }
   const cleanEndpoint = endpoint.startsWith("http")
     ? endpoint
     : `${base}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
 
-  let token = inMemoryToken;
-  if (!token) {
+  const publicAuth = isPublicAuthEndpoint(endpoint);
+
+  let token = publicAuth ? null : inMemoryToken;
+  if (!publicAuth && !token && !isLoggingOut) {
     try {
       const storedToken = await AsyncStorage.getItem("@student_token");
-      if (storedToken) {
+      if (storedToken && !isLoggingOut) {
         token = storedToken;
         inMemoryToken = token;
       }
@@ -251,6 +320,20 @@ export const apiFetch = async (
   }
 
   const controller = new AbortController();
+  const externalSignal = options.signal;
+  let abortedByCaller = false;
+  const onExternalAbort = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return { success: false, message: "Request cancelled", error: "Request cancelled", status: 0, aborted: true };
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
@@ -259,37 +342,44 @@ export const apiFetch = async (
       headers,
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
 
     const rawText = await response.text();
     let json: any = null;
-    try {
-      json = JSON.parse(rawText);
-    } catch {
-      const firstBrace = rawText.indexOf("{");
-      const lastBrace = rawText.lastIndexOf("}");
-      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-        try {
-          json = JSON.parse(rawText.substring(firstBrace, lastBrace + 1));
-        } catch {}
+    if (rawText) {
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        // Only attempt substring parse if content doesn't look like HTML
+        if (!/^\s*<!doctype|^\s*<html/i.test(rawText)) {
+          const firstBrace = rawText.indexOf("{");
+          const lastBrace = rawText.lastIndexOf("}");
+          if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+            try {
+              json = JSON.parse(rawText.substring(firstBrace, lastBrace + 1));
+            } catch {}
+          }
+        }
       }
     }
 
-    if (
-      response.status === 401 &&
-      !endpoint.includes("/auth/login") &&
-      !endpoint.includes("passcode")
-    ) {
+    if (response.status === 401 && !publicAuth && !isHandling401) {
+      isHandling401 = true;
       inMemoryToken = null;
       await AsyncStorage.multiRemove(["@student_token", "@student_user"]).catch(() => {});
       if (onUnauthorizedCallback) {
         onUnauthorizedCallback();
       }
+      setTimeout(() => {
+        isHandling401 = false;
+      }, 3000);
     }
 
-    const isSuccess = response.ok && (json?.success === true || json?.status === true);
-    const message = json?.message || (response.ok ? "Success" : `Request failed with status ${response.status}`);
+    const explicitFailure = json?.success === false || json?.status === false;
+    const isSuccess = response.ok && !explicitFailure;
+    const message =
+      json?.message || (response.ok ? "Success" : `Request failed with status ${response.status}`);
     const data = json?.data !== undefined ? json.data : json;
+    const errors = json?.errors;
     const errCode = json?.errors?.code || json?.code || null;
 
     if (!isSuccess) {
@@ -306,6 +396,7 @@ export const apiFetch = async (
         message: errMsg,
         error: errMsg,
         data,
+        errors,
         status: response.status,
       };
     }
@@ -314,42 +405,31 @@ export const apiFetch = async (
       success: true,
       message,
       data,
+      errors,
       status: response.status,
     };
   } catch (error: any) {
-    clearTimeout(timeoutId);
-    if (error.name === "AbortError") {
+    if (error?.name === "AbortError") {
+      if (abortedByCaller || externalSignal?.aborted) {
+        return {
+          success: false,
+          message: "Request cancelled",
+          error: "Request cancelled",
+          status: 0,
+          aborted: true,
+        };
+      }
       const msg = "Request timed out. Please check your internet connection.";
       return { success: false, message: msg, error: msg, status: 408 };
     }
     const msg = cleanErrorMessage(error?.message);
     return { success: false, message: msg, error: msg, status: 0 };
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 };
 
-export const apiClient = {
-  get: (endpoint: string, options: RequestInit = {}) =>
-    apiFetch(endpoint, { ...options, method: "GET" }),
-  post: (endpoint: string, body?: any, options: RequestInit = {}) =>
-    apiFetch(endpoint, {
-      ...options,
-      method: "POST",
-      body: body instanceof FormData ? body : JSON.stringify(body || {}),
-    }),
-  put: (endpoint: string, body?: any, options: RequestInit = {}) =>
-    apiFetch(endpoint, {
-      ...options,
-      method: "PUT",
-      body: body instanceof FormData ? body : JSON.stringify(body || {}),
-    }),
-  patch: (endpoint: string, body?: any, options: RequestInit = {}) =>
-    apiFetch(endpoint, {
-      ...options,
-      method: "PATCH",
-      body: body instanceof FormData ? body : JSON.stringify(body || {}),
-    }),
-  delete: (endpoint: string, options: RequestInit = {}) =>
-    apiFetch(endpoint, { ...options, method: "DELETE" }),
-};
-
-export default apiClient;
+export default apiFetch;

@@ -1,174 +1,174 @@
-import React, { useEffect } from 'react';
-import { Stack, useRouter, useSegments } from 'expo-router';
-import * as SplashScreen from 'expo-splash-screen';
-import { StatusBar } from 'expo-status-bar';
-import 'react-native-reanimated';
-import Toast, { ToastConfig, BaseToast, InfoToast } from 'react-native-toast-message';
-import { ThemeProvider, useTheme } from '../context/ThemeContext';
-import { AppProvider } from '../context/AppContext';
-import { AuthProvider, useAuth } from '../context/AuthContext';
-import GlobalMessageListener from '../components/GlobalMessageListener';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Stack, useRouter, useSegments } from "expo-router";
+import * as SplashScreen from "expo-splash-screen";
+import { StatusBar } from "expo-status-bar";
+import "react-native-reanimated";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
+import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
+import Toast, { ToastConfig, BaseToast, BaseToastProps, InfoToast } from "react-native-toast-message";
+import { ThemeProvider, useTheme } from "../context/ThemeContext";
+import { AppProvider } from "../context/AppContext";
+import { AuthProvider, useAuth } from "../context/AuthContext";
+import { ThemeColors } from "../constants/theme";
+import GlobalMessageListener from "../components/GlobalMessageListener";
+import { AppDialogHost } from "../components/common/AppDialog";
+import { KeyboardObserver } from "../components/common/KeyboardSpacer";
+import { AnimatedSplashOverlay } from "../components/common/AnimatedSplashOverlay";
+import { getFirebaseMessagingBridge } from "../services/firebaseMessaging";
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 // Top-level background message handler for when app is killed or in background
-try {
-  const fbMessaging = require('@react-native-firebase/messaging');
-  if (fbMessaging && typeof fbMessaging.getMessaging === 'function') {
-    const messagingInstance = fbMessaging.getMessaging();
-    fbMessaging.setBackgroundMessageHandler(messagingInstance, async (remoteMessage: any) => {
-      console.log('[FCM Background Message Received]:', remoteMessage?.messageId);
-    });
-  }
-} catch {
-  // Graceful fallback for Expo Go or environments without custom native binary
+const fbBridge = getFirebaseMessagingBridge();
+if (fbBridge && typeof fbBridge.module.setBackgroundMessageHandler === "function") {
+  fbBridge.module.setBackgroundMessageHandler(fbBridge.instance, async () => {
+    // Background FCM message acknowledged
+  });
 }
 
-const toastConfig: ToastConfig = {
-  success: (props) => (
-    <BaseToast
-      {...props}
-      text1NumberOfLines={2}
-      text2NumberOfLines={4}
-      style={{
-        borderLeftColor: '#10B981',
-        borderRadius: 14,
-        height: 'auto',
-        minHeight: 56,
-        width: '92%',
-        paddingVertical: 10,
-        backgroundColor: '#FFFFFF',
-      }}
-      contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 2 }}
-      text1Style={{ fontSize: 14, fontWeight: '700', color: '#111827' }}
-      text2Style={{ fontSize: 12.5, lineHeight: 18, color: '#4B5563', marginTop: 2 }}
-    />
-  ),
-  error: (props) => (
-    <BaseToast
-      {...props}
-      text1NumberOfLines={2}
-      text2NumberOfLines={4}
-      style={{
-        borderLeftColor: '#EF4444',
-        borderRadius: 14,
-        height: 'auto',
-        minHeight: 56,
-        width: '92%',
-        paddingVertical: 10,
-        backgroundColor: '#FFFFFF',
-      }}
-      contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 2 }}
-      text1Style={{ fontSize: 14, fontWeight: '700', color: '#111827' }}
-      text2Style={{ fontSize: 12.5, lineHeight: 18, color: '#4B5563', marginTop: 2 }}
-    />
-  ),
-  warning: (props) => (
-    <BaseToast
-      {...props}
-      text1NumberOfLines={2}
-      text2NumberOfLines={4}
-      style={{
-        borderLeftColor: '#F59E0B',
-        borderRadius: 14,
-        height: 'auto',
-        minHeight: 56,
-        width: '92%',
-        paddingVertical: 10,
-        backgroundColor: '#FFFFFF',
-      }}
-      contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 2 }}
-      text1Style={{ fontSize: 14, fontWeight: '700', color: '#111827' }}
-      text2Style={{ fontSize: 12.5, lineHeight: 18, color: '#4B5563', marginTop: 2 }}
-    />
-  ),
-  info: (props) => (
-    <InfoToast
-      {...props}
-      text1NumberOfLines={2}
-      text2NumberOfLines={4}
-      style={{
-        borderLeftColor: '#3B82F6',
-        borderRadius: 14,
-        height: 'auto',
-        minHeight: 56,
-        width: '92%',
-        paddingVertical: 10,
-        backgroundColor: '#FFFFFF',
-      }}
-      contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 2 }}
-      text1Style={{ fontSize: 14, fontWeight: '700', color: '#111827' }}
-      text2Style={{ fontSize: 12.5, lineHeight: 18, color: '#4B5563', marginTop: 2 }}
-    />
-  ),
+const createToastConfig = (colors: ThemeColors, isDark: boolean): ToastConfig => {
+  const bg = colors.surface;
+  const text1Style = { fontSize: 14, fontWeight: "700" as const, color: colors.textPrimary };
+  const text2Style = { fontSize: 12.5, lineHeight: 18, color: colors.textSecondary, marginTop: 2 };
+  const contentContainerStyle = { paddingHorizontal: 14, paddingVertical: 2 };
+
+  const createRenderer = (accent: string, ToastComponent: typeof BaseToast = BaseToast) => {
+    const ToastRenderer = (props: BaseToastProps) => (
+      <ToastComponent
+        {...props}
+        text1NumberOfLines={2}
+        text2NumberOfLines={4}
+        style={{
+          borderLeftColor: accent,
+          borderColor: colors.border,
+          borderWidth: isDark ? 1 : 0,
+          borderLeftWidth: 5,
+          borderRadius: 14,
+          height: "auto",
+          minHeight: 56,
+          width: "92%",
+          paddingVertical: 10,
+          backgroundColor: bg,
+        }}
+        contentContainerStyle={contentContainerStyle}
+        text1Style={text1Style}
+        text2Style={text2Style}
+      />
+    );
+    return ToastRenderer;
+  };
+
+  return {
+    success: createRenderer(colors.success),
+    error: createRenderer(colors.danger),
+    warning: createRenderer(colors.warning),
+    info: createRenderer(colors.info, InfoToast),
+  };
 };
+
+function ThemedToast() {
+  const { colors, isDark } = useTheme();
+  const toastConfig = useMemo(() => createToastConfig(colors, isDark), [colors, isDark]);
+  return <Toast config={toastConfig} />;
+}
 
 function RootLayoutContent() {
   const { colors } = useTheme();
-  const { user, isLoading } = useAuth();
+  const { user, token, isLoading } = useAuth();
   const segments = useSegments();
   const router = useRouter();
+
+  const [splashFinished, setSplashFinished] = useState(false);
+  const nativeSplashHiddenRef = useRef(false);
+
+  const isAuthenticated = Boolean(user && token);
+
+  const hideNativeSplashOnce = useCallback(() => {
+    if (nativeSplashHiddenRef.current) return;
+    nativeSplashHiddenRef.current = true;
+    SplashScreen.hideAsync().catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (isLoading) return;
 
-    const inAuthGroup = segments[0] === '(auth)';
+    const firstSegment = segments[0] as string | undefined;
+    const inAuthGroup = firstSegment === "(auth)";
+    const isRootIndex = !firstSegment || firstSegment === "index";
 
-    if (!user && !inAuthGroup) {
-      // Redirect to login if user is not authenticated
-      router.replace('/(auth)/login');
-    } else if (user && inAuthGroup) {
-      // Redirect to main tabs if user is authenticated
-      router.replace('/(tabs)');
+    if (!isAuthenticated && !inAuthGroup) {
+      router.replace("/(auth)/login");
+    } else if (isAuthenticated && (inAuthGroup || isRootIndex)) {
+      router.replace("/(tabs)");
     }
+  }, [isAuthenticated, isLoading, segments, router]);
 
-    SplashScreen.hideAsync().catch(() => {});
-  }, [user, isLoading, segments, router]);
-
-  if (isLoading) {
-    return null;
-  }
+  const showSplash = !splashFinished;
 
   return (
     <>
-      <StatusBar style={colors.statusBarStyle} />
+      <StatusBar style={showSplash ? "dark" : colors.statusBarStyle} />
       <Stack
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.background },
         }}
       >
-        <Stack.Screen name="(auth)" options={{ headerShown: false }} />
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="chat" options={{ headerShown: false }} />
-        <Stack.Screen name="assignment-detail" options={{ headerShown: false }} />
-        <Stack.Screen name="syllabus" options={{ headerShown: false }} />
-        <Stack.Screen name="holidays" options={{ headerShown: false }} />
-        <Stack.Screen name="change-password" options={{ headerShown: false }} />
-        <Stack.Screen name="notices" options={{ headerShown: false }} />
-        <Stack.Screen name="timetable" options={{ headerShown: false }} />
-        <Stack.Screen name="attendance" options={{ headerShown: false }} />
-        <Stack.Screen name="exam-results" options={{ headerShown: false }} />
-        <Stack.Screen name="study-materials" options={{ headerShown: false }} />
-        <Stack.Screen name="transport" options={{ headerShown: false }} />
-        <Stack.Screen name="hostel" options={{ headerShown: false }} />
-        <Stack.Screen name="activities" options={{ headerShown: false }} />
-        <Stack.Screen name="documents" options={{ headerShown: false }} />
+        <Stack.Screen name="index" />
+        <Stack.Screen name="(auth)" />
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="chat" />
+        <Stack.Screen
+          name="image-viewer"
+          options={{
+            animation: "fade",
+            contentStyle: { backgroundColor: "#000000" },
+          }}
+        />
+        <Stack.Screen name="assignment-detail" />
+        <Stack.Screen name="assignment-attempt" />
+        <Stack.Screen name="assignment-result" />
+        <Stack.Screen name="syllabus" />
+        <Stack.Screen name="holidays" />
+        <Stack.Screen name="change-password" />
+        <Stack.Screen name="notices" />
+        <Stack.Screen name="timetable" />
+        <Stack.Screen name="attendance" />
+        <Stack.Screen name="exam-results" />
+        <Stack.Screen name="study-materials" />
+        <Stack.Screen name="transport" />
+        <Stack.Screen name="hostel" />
+        <Stack.Screen name="activities" />
+        <Stack.Screen name="documents" />
+        <Stack.Screen name="library" />
       </Stack>
+      {showSplash && (
+        <AnimatedSplashOverlay
+          appReady={!isLoading}
+          onReadyToHideNativeSplash={hideNativeSplashOnce}
+          onFinish={() => setSplashFinished(true)}
+        />
+      )}
+      <AppDialogHost />
     </>
   );
 }
 
 export default function RootLayout() {
   return (
-    <ThemeProvider>
-      <AuthProvider>
-        <AppProvider>
-          <GlobalMessageListener />
-          <RootLayoutContent />
-          <Toast config={toastConfig} />
-        </AppProvider>
-      </AuthProvider>
-    </ThemeProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppProvider>
+            <BottomSheetModalProvider>
+              <GlobalMessageListener />
+              <KeyboardObserver />
+              <RootLayoutContent />
+            </BottomSheetModalProvider>
+            <ThemedToast />
+          </AppProvider>
+        </AuthProvider>
+      </ThemeProvider>
+    </GestureHandlerRootView>
   );
 }
